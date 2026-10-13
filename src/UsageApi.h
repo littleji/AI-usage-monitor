@@ -12,6 +12,12 @@
  *
  * access token 只在一次请求期间以局部变量形式存在，用完立刻清零，
  * 不写入任何缓存、配置或日志。
+ *
+ * 代理：WinHTTP 不像 curl/Node/Python 那样自动认 https_proxy/http_proxy
+ * 环境变量，发请求前会先读这几个变量自己传给 WinHttpOpen，没配置时才退回
+ * 系统自动代理检测。不这么做的话，配了本地代理（Clash/V2Ray 之类）的用户
+ * 这里会直连出去，/api/oauth/usage 对直连 IP 更敏感，稳定 403，跟 token
+ * 是否过期无关（真实复现过）。
  */
 #pragma once
 
@@ -52,7 +58,8 @@ enum class Status
     Ok,
     NoCredentials,      /**< 找不到 .credentials.json */
     BadCredentials,     /**< 文件存在但取不出 accessToken */
-    Unauthorized,       /**< HTTP 401/403，通常是 token 过期 */
+    Unauthorized,       /**< HTTP 401/403——token 过期是一种可能，但也可能是直连被拒
+                             （本机配了代理却没传给本插件），别一口咬定是 token 问题 */
     RateLimited,        /**< HTTP 429，请求过于频繁 */
     HttpError,          /**< 其他 HTTP 状态码 */
     NetworkError,       /**< 连接失败 / 超时 */

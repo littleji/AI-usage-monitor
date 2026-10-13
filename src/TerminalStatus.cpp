@@ -109,6 +109,25 @@ bool IsBetterForPid(const Entry& candidate, const Entry& current_best)
 }
 
 /**
+ * 进程镜像路径是否是 Claude Code 自升级后改名晾在一边的旧版可执行文件
+ * （形如 claude.exe.old.<时间戳>.<pid>）。这类进程升级时本该退出，但实测
+ * 会卡成僵尸：PID 依然 STILL_ACTIVE，状态文件停在几天前的 idle/done 不再
+ * 更新，任务栏圆点跟着常驻。文件名里带 ".old." 就不是真终端会话，不等它
+ * 自然退出，直接当死进程处理。
+ */
+bool IsOldUpdaterLeftover(HANDLE process)
+{
+    wchar_t path[MAX_PATH]{};
+    DWORD size = MAX_PATH;
+    if (!::QueryFullProcessImageNameW(process, 0, path, &size))
+        return false;
+    const std::wstring image(path, size);
+    const size_t slash = image.find_last_of(L"\\/");
+    const std::wstring filename = slash == std::wstring::npos ? image : image.substr(slash + 1);
+    return filename.find(L".old.") != std::wstring::npos;
+}
+
+/**
  * 拥有这个终端的进程是否还活着。pid==0（旧格式文件，没记录 pid）时无法判断，
  * 返回 true 交给调用方走 updated_at 超时兜底，不误删。
  */
@@ -121,6 +140,11 @@ bool IsProcessAlive(unsigned long pid)
         return false;   // 打不开：进程已经不存在了（PID 有极小概率被别的进程复用，可接受）
     DWORD exit_code = 0;
     const bool got_exit_code = ::GetExitCodeProcess(process, &exit_code) != FALSE;
+    if (got_exit_code && exit_code == STILL_ACTIVE && IsOldUpdaterLeftover(process))
+    {
+        ::CloseHandle(process);
+        return false;
+    }
     ::CloseHandle(process);
     return got_exit_code && exit_code == STILL_ACTIVE;
 }

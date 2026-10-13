@@ -62,6 +62,43 @@ std::wstring GetEnvVar(const wchar_t* name)
     return std::wstring(buffer.data(), written);
 }
 
+/** 把 "http://host:port/" 这种形式砍成 WinHttpOpen 要的 "host:port" */
+std::wstring StripProxyScheme(const std::wstring& raw)
+{
+    std::wstring value = raw;
+    const size_t scheme_end = value.find(L"://");
+    if (scheme_end != std::wstring::npos)
+        value = value.substr(scheme_end + 3);
+    const size_t slash = value.find(L'/');
+    if (slash != std::wstring::npos)
+        value = value.substr(0, slash);
+    return value;
+}
+
+/**
+ * 按 https_proxy / http_proxy / all_proxy（大小写都认）取用户配置的代理地址。
+ * WinHTTP 不像 curl / Node / Python 那样会自动读这几个环境变量——那是那些
+ * 工具自己的约定，Windows 系统层面不认。不自己读、自己传给 WinHttpOpen 的话，
+ * 配了本地代理（Clash/V2Ray 之类，很多人用它们走系统代理或仅设了这几个环境
+ * 变量）的用户，插件这边的请求会直连出去；实测 /api/oauth/usage 这个未公开
+ * 接口对直连 IP 更敏感，直连时拿同一个有效 token 稳定 403 Request not allowed，
+ * 走代理立刻 200——跟 token 是否过期无关。
+ */
+std::wstring GetProxyFromEnv()
+{
+    const wchar_t* const names[] = {
+        L"https_proxy", L"HTTPS_PROXY", L"http_proxy", L"HTTP_PROXY",
+        L"all_proxy", L"ALL_PROXY",
+    };
+    for (const wchar_t* name : names)
+    {
+        const std::wstring value = GetEnvVar(name);
+        if (!value.empty())
+            return StripProxyScheme(value);
+    }
+    return std::wstring();
+}
+
 /** 读取整个文件为字节串。失败返回 false。 */
 bool ReadWholeFile(const std::wstring& path, std::string& out)
 {
@@ -224,9 +261,19 @@ bool HttpGetTo(const std::wstring& host, const std::wstring& path,
                int& out_retry_after, std::string& out_body, std::wstring& out_error)
 {
     const std::wstring user_agent = GetUserAgent();
+    const std::wstring env_proxy = GetProxyFromEnv();
 
-    Handle session(::WinHttpOpen(user_agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    Handle session;
+    if (!env_proxy.empty())
+    {
+        session.Reset(::WinHttpOpen(user_agent.c_str(), WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                                    env_proxy.c_str(), WINHTTP_NO_PROXY_BYPASS, 0));
+    }
+    if (!session)
+    {
+        session.Reset(::WinHttpOpen(user_agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    }
     if (!session)
     {
         // 较老的系统不支持 AUTOMATIC_PROXY，退回到系统默认代理配置
@@ -866,8 +913,11 @@ Result Fetch(const ProviderConfig& cfg)
         if (http_status == 401 || http_status == 403)
         {
             result.status = Status::Unauthorized;
-            result.message = L"访问令牌已失效（HTTP " + std::to_wstring(http_status) +
-                             L"）\n请在 Claude Code 中重新登录以刷新凭据";
+            result.message = L"访问被拒绝（HTTP " + std::to_wstring(http_status) + L"）" +
+                             (detail.empty() ? std::wstring() : L"：" + detail) +
+                             L"\n如果令牌确实过期，请在 Claude Code 中重新登录；"
+                             L"如果 Claude Code 本身用得正常，更可能是本机配了代理"
+                             L"（如 Clash/V2Ray）而本插件没走代理——检查 https_proxy 环境变量";
         }
         else if (http_status == 429)
         {
