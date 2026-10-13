@@ -18,6 +18,18 @@ const wchar_t* Pick(const wchar_t* zh, const wchar_t* en)
     return PluginUseChinese() ? zh : en;
 }
 
+/** 当前 provider 模式显示名（BuildTooltip / GetCommandName 都要用） */
+const wchar_t* ProviderModeLabel(usage::ProviderMode m, bool zh)
+{
+    switch (m)
+    {
+    case usage::ProviderMode::Official: return zh ? L"Anthropic 官方" : L"Anthropic official";
+    case usage::ProviderMode::Minimax:  return zh ? L"minimax 三方" : L"minimax third-party";
+    case usage::ProviderMode::Auto:     return zh ? L"自动（看 ANTHROPIC_BASE_URL）" : L"Auto (per ANTHROPIC_BASE_URL)";
+    }
+    return L"";
+}
+
 /** 把百分比按 cship 的方式取整成字符串 */
 std::wstring FormatPercent(double utilization)
 {
@@ -175,6 +187,14 @@ bool CUsageItem::IsCustomDraw() const
 
 std::wstring CUsageItem::BuildValueSampleText() const
 {
+    // 三方模型场景下显示的是「三方」两字，要比「100% (23h59m)」短很多——
+    // 按真实情况来估值，避免给窗口布局腾太多宽度。
+    const usage::Snapshot snap = usage::Service::Instance().GetSnapshot();
+    if (snap.last_status == usage::Status::ThirdParty)
+    {
+        const std::wstring& label = Layout().label;
+        return label.empty() ? std::wstring(L"三方") : label + L" 三方";
+    }
     // 最坏情况：三位数百分比、最长的剩余时间串、最长的绝对时刻串
     return usage::ApplyFormat(Layout().format, 100.0, L"23h59m", L"88-88 88:88");
 }
@@ -310,6 +330,16 @@ const usage::Period* CUsageItem::PickPeriod(const usage::Data& data) const
 void CUsageItem::Update(const usage::Snapshot& snapshot, time_t now)
 {
     const usage::ItemDisplay& layout = Layout();
+
+    // 三方模型不走 OAuth 用量接口：直接用「三方」当主显示，避免刷出"--"或
+    // 反复试错 401 让界面一直闪。鼠标提示里再讲清楚原因。
+    if (snapshot.last_status == usage::Status::ThirdParty)
+    {
+        m_value_text = L"三方";   // 「三方」
+        m_percent = -1.0;
+        m_full_text = layout.label.empty() ? m_value_text : layout.label + L" " + m_value_text;
+        return;
+    }
 
     if (!snapshot.has_data)
     {
@@ -592,6 +622,12 @@ void CClaudeUsagePlugin::BuildTooltip(const usage::Snapshot& snapshot, time_t no
     const bool zh = PluginUseChinese();
     std::wstring text = m_item_terminals.BuildTooltipSection(zh) + L"\n";
 
+    // 顶部一行：当前 provider 模式，方便确认走的是官方还是三方
+    const usage::ProviderMode mode = usage::Service::Instance().GetProviderConfig().mode;
+    text += zh ? L"当前 provider：" : L"Provider: ";
+    text += std::wstring(ProviderModeLabel(mode, zh));
+    text += L"\n\n";
+
     auto append_period = [&](const wchar_t* label, const usage::Period& period)
     {
         if (!period.present)
@@ -610,7 +646,21 @@ void CClaudeUsagePlugin::BuildTooltip(const usage::Snapshot& snapshot, time_t no
         text += L"\n";
     };
 
-    if (snapshot.has_data)
+    if (snapshot.last_status == usage::Status::ThirdParty)
+    {
+        // 三方模型场景：把 ANTHROPIC_BASE_URL 显示给用户，便于确认走的是哪个网关
+        text += zh ? L"当前走的是三方模型（非 Anthropic 官方）"
+                   : L"Using a third-party model (not Anthropic official)";
+        text += L"\n";
+        text += zh ? L"端点：" : L"Endpoint: ";
+        text += snapshot.base_url.empty() ? (zh ? L"（未设置 ANTHROPIC_BASE_URL）" : L"(not set)")
+                                          : snapshot.base_url;
+        text += L"\n";
+        text += zh ? L"三方网关不代理 OAuth 用量接口，本插件无法读取额度。"
+                   : L"Third-party gateways don't proxy the OAuth usage endpoint; "
+                      L"this plugin can't read usage.";
+    }
+    else if (snapshot.has_data)
     {
         append_period(zh ? L"5 小时窗口：" : L"5-hour window: ", snapshot.data.five_hour);
         append_period(zh ? L"7 天窗口：" : L"7-day window: ", snapshot.data.seven_day);
@@ -717,20 +767,60 @@ void CClaudeUsagePlugin::OnInitialize(ITrafficMonitor* pApp)
 
 int CClaudeUsagePlugin::GetCommandCount()
 {
-    return 1;
+    return 4;
 }
 
 const wchar_t* CClaudeUsagePlugin::GetCommandName(int command_index)
 {
-    if (command_index == 0)
-        return Pick(L"立即刷新用量", L"Refresh usage now");
+    const usage::ProviderMode cur = usage::Service::Instance().GetProviderConfig().mode;
+    const bool zh = PluginUseChinese();
+    switch (command_index)
+    {
+    case 0: return Pick(L"立即刷新用量", L"Refresh usage now");
+    case 1:
+        return cur == usage::ProviderMode::Official
+            ? Pick(L"● Anthropic 官方", L"● Anthropic official")
+            : Pick(L"   切换到 Anthropic 官方", L"   Switch to Anthropic official");
+    case 2:
+        return cur == usage::ProviderMode::Minimax
+            ? Pick(L"● minimax 三方", L"● minimax third-party")
+            : Pick(L"   切换到 minimax 三方", L"   Switch to minimax third-party");
+    case 3:
+        return cur == usage::ProviderMode::Auto
+            ? Pick(L"● 自动模式", L"● Auto mode")
+            : Pick(L"   切换到自动模式", L"   Switch to auto mode");
+    }
     return nullptr;
+}
+
+/** 把 [provider] mode 改成指定值；修改后重新读取配置并触发一次刷新 */
+void CClaudeUsagePlugin::SwitchProviderMode(const wchar_t* mode_value)
+{
+    const std::wstring ini_path = usage::Service::Instance().GetConfigPath();
+    if (ini_path.empty())
+        return;
+    ::WritePrivateProfileStringW(L"provider", L"mode", mode_value, ini_path.c_str());
+    usage::Service::Instance().ReloadConfig();
+    usage::Service::Instance().RequestRefresh();
 }
 
 void CClaudeUsagePlugin::OnPluginCommand(int command_index, void* /*hWnd*/, void* /*para*/)
 {
-    if (command_index == 0)
+    switch (command_index)
+    {
+    case 0:
         usage::Service::Instance().RequestRefresh();
+        break;
+    case 1:
+        SwitchProviderMode(L"official");
+        break;
+    case 2:
+        SwitchProviderMode(L"minimax");
+        break;
+    case 3:
+        SwitchProviderMode(L"auto");
+        break;
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////

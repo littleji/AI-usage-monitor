@@ -200,59 +200,28 @@ std::wstring DescribeErrorBody(const std::string& body)
     return Utf8ToWide(snippet);
 }
 
-std::wstring DescribeWinHttpError(DWORD code)
-{
-    switch (code)
-    {
-    case ERROR_WINHTTP_TIMEOUT:
-        return L"请求超时";
-    case ERROR_WINHTTP_NAME_NOT_RESOLVED:
-        return L"无法解析 api.anthropic.com";
-    case ERROR_WINHTTP_CANNOT_CONNECT:
-        return L"无法连接到 api.anthropic.com";
-    case ERROR_WINHTTP_CONNECTION_ERROR:
-        return L"连接被中断";
-    case ERROR_WINHTTP_SECURE_FAILURE:
-        return L"TLS 握手失败";
-    default:
-    {
-        wchar_t buffer[64]{};
-        _snwprintf_s(buffer, _TRUNCATE, L"网络错误（代码 %lu）", code);
-        return buffer;
-    }
-    }
-}
+// 前向声明：HttpGetTo 实际实现靠下面 GetUserAgent / DescribeWinHttpError /
+// ReadRetryAfter，这些函数原本排在 HttpGet 之后；三方 fetch 把 HttpGetTo 提到
+// 上方来用，所以需要这些前向声明。
+std::wstring GetUserAgent();
+std::wstring DescribeWinHttpError(DWORD code);
+int ReadRetryAfter(HINTERNET request);
+bool HttpGetTo(const std::wstring& host, const std::wstring& path,
+               const std::wstring& bearer_token, DWORD& out_status,
+               int& out_retry_after, std::string& out_body, std::wstring& out_error);
 
-/**
- * 请求使用的 User-Agent。
- * 少数代理/网关会按 User-Agent 做拦截或限流，允许用环境变量
- * CLAUDE_USAGE_MONITOR_UA 覆盖，便于排查这类问题。
- */
-std::wstring GetUserAgent()
-{
-    const std::wstring override_ua = GetEnvVar(L"CLAUDE_USAGE_MONITOR_UA");
-    return override_ua.empty() ? std::wstring(kDefaultUserAgent) : override_ua;
-}
 
-/** 读取 Retry-After 响应头（秒）。没有该头或无法解析时返回 0。 */
-int ReadRetryAfter(HINTERNET request)
-{
-    wchar_t buffer[64]{};
-    DWORD size = sizeof(buffer);
-    if (!::WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM,
-                               L"Retry-After", buffer, &size, WINHTTP_NO_HEADER_INDEX))
-    {
-        return 0;
-    }
-    const long seconds = ::wcstol(buffer, nullptr, 10);
-    if (seconds <= 0 || seconds > 3600)
-        return 0;
-    return static_cast<int>(seconds);
-}
-
-/** 执行一次 HTTPS GET。成功返回 true 并写出状态码与响应体。 */
+/** 执行一次 HTTPS GET（默认打官方 api.anthropic.com）。三方 fetch 用 HttpGetTo。 */
 bool HttpGet(const std::wstring& bearer_token, DWORD& out_status,
              int& out_retry_after, std::string& out_body, std::wstring& out_error)
+{
+    return HttpGetTo(kApiHost, kApiPath, bearer_token, out_status,
+                     out_retry_after, out_body, out_error);
+}
+
+bool HttpGetTo(const std::wstring& host, const std::wstring& path,
+               const std::wstring& bearer_token, DWORD& out_status,
+               int& out_retry_after, std::string& out_body, std::wstring& out_error)
 {
     const std::wstring user_agent = GetUserAgent();
 
@@ -279,14 +248,14 @@ bool HttpGet(const std::wstring& bearer_token, DWORD& out_status,
     ::WinHttpSetOption(session.Get(), WINHTTP_OPTION_DECOMPRESSION,
                        &decompression, sizeof(decompression));
 
-    Handle connect(::WinHttpConnect(session.Get(), kApiHost, INTERNET_DEFAULT_HTTPS_PORT, 0));
+    Handle connect(::WinHttpConnect(session.Get(), host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0));
     if (!connect)
     {
         out_error = DescribeWinHttpError(::GetLastError());
         return false;
     }
 
-    Handle request(::WinHttpOpenRequest(connect.Get(), L"GET", kApiPath, nullptr,
+    Handle request(::WinHttpOpenRequest(connect.Get(), L"GET", path.c_str(), nullptr,
                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                         WINHTTP_FLAG_SECURE));
     if (!request)
@@ -363,7 +332,373 @@ bool HttpGet(const std::wstring& bearer_token, DWORD& out_status,
     return true;
 }
 
+std::wstring DescribeWinHttpError(DWORD code)
+{
+    switch (code)
+    {
+    case ERROR_WINHTTP_TIMEOUT:
+        return L"请求超时";
+    case ERROR_WINHTTP_NAME_NOT_RESOLVED:
+        return L"无法解析 api.anthropic.com";
+    case ERROR_WINHTTP_CANNOT_CONNECT:
+        return L"无法连接到 api.anthropic.com";
+    case ERROR_WINHTTP_CONNECTION_ERROR:
+        return L"连接被中断";
+    case ERROR_WINHTTP_SECURE_FAILURE:
+        return L"TLS 握手失败";
+    default:
+    {
+        wchar_t buffer[64]{};
+        _snwprintf_s(buffer, _TRUNCATE, L"网络错误（代码 %lu）", code);
+        return buffer;
+    }
+    }
+}
+
+/**
+ * 请求使用的 User-Agent。
+ * 少数代理/网关会按 User-Agent 做拦截或限流，允许用环境变量
+ * CLAUDE_USAGE_MONITOR_UA 覆盖，便于排查这类问题。
+ */
+std::wstring GetUserAgent()
+{
+    const std::wstring override_ua = GetEnvVar(L"CLAUDE_USAGE_MONITOR_UA");
+    return override_ua.empty() ? std::wstring(kDefaultUserAgent) : override_ua;
+}
+
+/** 读取 Retry-After 响应头（秒）。没有该头或无法解析时返回 0。 */
+int ReadRetryAfter(HINTERNET request)
+{
+    wchar_t buffer[64]{};
+    DWORD size = sizeof(buffer);
+    if (!::WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM,
+                               L"Retry-After", buffer, &size, WINHTTP_NO_HEADER_INDEX))
+    {
+        return 0;
+    }
+    const long seconds = ::wcstol(buffer, nullptr, 10);
+    if (seconds <= 0 || seconds > 3600)
+        return 0;
+    return static_cast<int>(seconds);
+}
+
 }   // namespace
+
+// 三方提供方专用 fetch：minimaxi.com ——
+//   GET <host>/v1/token_plan/remains
+//   Authorization: Bearer <ANTHROPIC_AUTH_TOKEN>
+//
+// host 从用户配置的 ANTHROPIC_BASE_URL 里抽出来（常见两种：api.minimaxi.com
+// 和 www.minimaxi.com 都通，但用用户自己的更稳）；找不到匹配的 host 才退回
+// www.minimaxi.com 兜底。
+//
+// 响应形态没官方文档：典型 shape 是
+//   {"base_resp":{"status_code":0,"status_msg":""},"data":{"current_credit":X,...}}
+// 鉴权失败时 base_resp.status_code 是 1004，data 整个字段缺失——这种不算
+// 「成功取到」，要原样把 status_msg 透出去。
+//   此处解析走两种思路：
+//     1) 顶层或 data / plan / usage / result 任一 wrapper 下，能找到剩余+总量
+//        → 算出已用百分比
+//     2) 直接拿到 utilization / used_percent / usage 等百分比字段
+//   字段名按 minimax 文档常见命名给一长串候选，命中其一即可。
+//
+// 返回 true 表示成功取到数据并填到 result.data；false 表示「不适用 / 失败」
+// 让调用方继续走 ThirdParty 兜底。
+namespace {
+
+/** 从 "https://api.minimaxi.com/anthropic" 抽 host "api.minimaxi.com"。失败返回空。 */
+std::wstring ExtractHostFromUrl(const std::wstring& url)
+{
+    if (url.empty())
+        return std::wstring();
+
+    constexpr const wchar_t* kSchemes[] = { L"https://", L"http://" };
+    size_t pos = std::wstring::npos;
+    for (const wchar_t* scheme : kSchemes)
+    {
+        const size_t p = url.find(scheme);
+        if (p == 0)
+        {
+            pos = wcslen(scheme);
+            break;
+        }
+    }
+    if (pos == std::wstring::npos)
+        return std::wstring();
+
+    const size_t end = url.find(L'/', pos);
+    const size_t host_len = (end == std::wstring::npos) ? url.size() - pos : end - pos;
+    if (host_len == 0)
+        return std::wstring();
+
+    std::wstring host = url.substr(pos, host_len);
+    if (host.front() == L'[')   // [::1]:port 这种 IPv6 literal，留着即可
+        return host;
+    if (host.front() == L'.')
+        return std::wstring();
+    return host;
+}
+
+/** UTF-8 body 的前 N 字节截断回显，便于排查接口字段不识别的问题 */
+std::wstring PreviewBody(const std::string& body, size_t max_bytes = 200)
+{
+    std::string snippet = body.substr(0, std::min(body.size(), max_bytes));
+    for (char& c : snippet)
+    {
+        if (c == '\r' || c == '\n')
+            c = ' ';
+    }
+    return Utf8ToWide(snippet);
+}
+
+}   // namespace
+
+bool TryFetchMinimax(const std::wstring& base_url,
+                     const ProviderConfig& cfg, Result& result)
+{
+    // mode=minimax 时，base_url 可能为空（用户没设 ANTHROPIC_BASE_URL）——这种情况
+    // 也照样走 minimax 路径。auto 模式下还是要靠 base_url 命中 minimaxi.com 才走。
+    const bool mode_forces_minimax = (cfg.mode == ProviderMode::Minimax);
+    if (!mode_forces_minimax)
+    {
+        if (base_url.find(L"minimaxi.com") == std::wstring::npos &&
+            base_url.find(L"minimax.com") == std::wstring::npos)
+            return false;
+    }
+
+    // token 优先级——ini > env。ini 是显式配置，不依赖 TrafficMonitor 启动链
+    // 能否继承到 ANTHROPIC_AUTH_TOKEN（Listary / 计划任务 / 各种 launcher
+    // 只继承 User/Machine 级 env，进程级 env 一律丢失）。
+    std::wstring token = cfg.minimax_token;
+    if (token.empty())
+        token = GetEnvVar(L"ANTHROPIC_AUTH_TOKEN");
+    if (token.empty())
+        token = GetEnvVar(L"ANTHROPIC_API_KEY");
+    if (token.empty())
+        return false;
+
+    // host 优先级——ini > BASE_URL 抽取 > www. 兜底
+    std::wstring host = cfg.minimax_host;
+    if (host.empty())
+        host = ExtractHostFromUrl(base_url);
+    if (host.empty())
+        host = L"www.minimaxi.com";
+
+    DWORD status = 0;
+    int retry_after = 0;
+    std::string body;
+    std::wstring network_error;
+    const bool ok = HttpGetTo(host, L"/v1/token_plan/remains",
+                              token, status, retry_after, body, network_error);
+    WipeWString(token);   // token 用完即焚
+    if (!ok)
+    {
+        result.status = Status::NetworkError;
+        result.message = L"minimaxi 用量接口连接失败（" + host + L"）：" + network_error;
+        return true;
+    }
+    if (status != 200)
+    {
+        result.status = Status::HttpError;
+        const std::wstring preview = PreviewBody(body);
+        result.message = L"minimaxi 用量接口返回 HTTP " + std::to_wstring(status);
+        if (!preview.empty())
+            result.message += L"\n" + preview;
+        return true;
+    }
+
+    mjson::Value root;
+    if (!mjson::Parse(body, root))
+    {
+        result.status = Status::ParseError;
+        result.message = L"minimaxi 用量接口返回的内容无法解析：" + PreviewBody(body);
+        return true;
+    }
+
+    // 先看 base_resp.status_code：minimaxi 系接口成功响应都带 status_code==0；
+    // 非 0 表示鉴权失败、欠费、限流等异常，data 经常缺字段，必须当错误返回。
+    if (const mjson::Value* base_resp = root.FindObject("base_resp"))
+    {
+        double code = -1.0;
+        std::string msg;
+        base_resp->GetNumber("status_code", code);
+        base_resp->GetString("status_msg", msg);
+        if (code != 0.0)
+        {
+            result.status = Status::HttpError;
+            result.message = L"minimaxi 用量接口返回业务错误";
+            if (code >= 0)
+            {
+                wchar_t num[32]{};
+                _snwprintf_s(num, _TRUNCATE, L"（code %.0f）", code);
+                result.message += num;
+            }
+            if (!msg.empty())
+                result.message += L"\n" + Utf8ToWide(msg);
+            return true;
+        }
+    }
+
+    // 宽松解析：尝试多种字段组合
+    double remaining = -1.0;
+    double total = -1.0;
+    double used_percent = -1.0;
+    // minimax 系响应里给的是「剩余百分比」字段（current_interval_remaining_percent
+    // / current_weekly_remaining_percent），值域 0~100，表示还剩多少；利用率 = 100 - 这个。
+    double interval_remaining_percent = -1.0;
+    double weekly_remaining_percent = -1.0;
+
+    auto try_number = [&](const mjson::Value* v, const char* name, double& out) {
+        if (v == nullptr) return;
+        const mjson::Value* child = v->Find(name);
+        if (child != nullptr && child->type == mjson::Value::T_NUMBER)
+            out = child->number;
+    };
+
+    auto fill_from = [&](const mjson::Value* v) {
+        if (remaining < 0) try_number(v, "remaining", remaining);
+        if (remaining < 0) try_number(v, "remain", remaining);
+        if (remaining < 0) try_number(v, "remaining_credits", remaining);
+        if (remaining < 0) try_number(v, "left", remaining);
+        if (remaining < 0) try_number(v, "current_credit", remaining);
+        if (remaining < 0) try_number(v, "credit_remaining", remaining);
+        if (remaining < 0) try_number(v, "credit_left", remaining);
+        if (remaining < 0) try_number(v, "available", remaining);
+        if (remaining < 0) try_number(v, "available_credit", remaining);
+
+        if (total < 0) try_number(v, "total", total);
+        if (total < 0) try_number(v, "total_credits", total);
+        if (total < 0) try_number(v, "limit", total);
+        if (total < 0) try_number(v, "quota", total);
+        if (total < 0) try_number(v, "total_credit", total);
+        if (total < 0) try_number(v, "credit_total", total);
+        if (total < 0) try_number(v, "credit_limit", total);
+        if (total < 0) try_number(v, "max_credit", total);
+
+        if (used_percent < 0) try_number(v, "utilization", used_percent);
+        if (used_percent < 0) try_number(v, "used_percent", used_percent);
+        if (used_percent < 0) try_number(v, "usage", used_percent);
+        if (used_percent < 0) try_number(v, "used_ratio", used_percent);
+        if (used_percent < 0) try_number(v, "used", used_percent);   // 已用额度，需要 total
+        if (used_percent < 0) try_number(v, "used_credit", used_percent);
+
+        if (interval_remaining_percent < 0)
+            try_number(v, "current_interval_remaining_percent", interval_remaining_percent);
+        if (interval_remaining_percent < 0)
+            try_number(v, "interval_remaining_percent", interval_remaining_percent);
+        if (weekly_remaining_percent < 0)
+            try_number(v, "current_weekly_remaining_percent", weekly_remaining_percent);
+        if (weekly_remaining_percent < 0)
+            try_number(v, "weekly_remaining_percent", weekly_remaining_percent);
+    };
+
+    // 先看顶层
+    fill_from(&root);
+    // 嵌一层 data / plan / usage / result
+    for (const char* wrapper : { "data", "plan", "usage", "result" })
+    {
+        const mjson::Value* w = root.Find(wrapper);
+        if (w == nullptr) continue;
+        fill_from(w);
+    }
+
+    // minimax 形态：根上有 model_remains 数组，每条按 model_name 区分（"general" /
+    // "video" 等）。优先取 model_name=="general" 的那条，回退到第一条非空条目。
+    // 在该条目下读 current_interval_remaining_percent / current_weekly_remaining_percent。
+    if (interval_remaining_percent < 0 || weekly_remaining_percent < 0)
+    {
+        const mjson::Value* arr = root.Find("model_remains");
+        if (arr != nullptr && arr->type == mjson::Value::T_ARRAY && !arr->array.empty())
+        {
+            const mjson::Value* picked = nullptr;
+            for (const mjson::Value& entry : arr->array)
+            {
+                if (entry.type != mjson::Value::T_OBJECT)
+                    continue;
+                std::string name;
+                entry.GetString("model_name", name);
+                if (name == "general")
+                {
+                    picked = &entry;
+                    break;
+                }
+            }
+            if (picked == nullptr)
+                picked = &arr->array.front();
+            if (picked != nullptr)
+                fill_from(picked);
+        }
+    }
+
+    // 算利用率：优先用 weekly 字段（用作 7d 主显示），退而用 interval（用作 5h 主显示），
+    // 最后再用 used_percent / remaining / total 三件套反算。
+    double utilization_7d = -1.0;
+    double utilization_5h = -1.0;
+    if (weekly_remaining_percent >= 0 && weekly_remaining_percent <= 100)
+        utilization_7d = 100.0 - weekly_remaining_percent;
+    if (interval_remaining_percent >= 0 && interval_remaining_percent <= 100)
+        utilization_5h = 100.0 - interval_remaining_percent;
+
+    auto compute_from_triple = [&](double up, double rem, double tot) -> double {
+        if (up >= 0 && up <= 100) return up;
+        if (up > 0 && tot > 0) { const double p = up / tot * 100.0; if (p >= 0 && p <= 100) return p; }
+        if (rem >= 0 && tot > 0) return (1.0 - rem / tot) * 100.0;
+        return -1.0;
+    };
+
+    if (utilization_7d < 0) utilization_7d = compute_from_triple(used_percent, remaining, total);
+    if (utilization_5h < 0) utilization_5h = compute_from_triple(used_percent, remaining, total);
+
+    const double utilization = (utilization_7d >= 0) ? utilization_7d : utilization_5h;
+
+    if (utilization < 0 || utilization > 100)
+    {
+        result.status = Status::ParseError;
+        result.message = L"minimaxi 用量接口返回的数据缺少 known 字段：\n" + PreviewBody(body);
+        return true;
+    }
+
+    // 把 5h / 7d 两个窗口都填上——利用率一样，重置时间也用接口给的 end_time（毫秒）。
+    // 没拿到端点时间时兜底为 24h。
+    result.data = Data{};
+    auto fill_window = [](usage::Period& period, double pct, double end_ms) {
+        period.present = true;
+        period.utilization = pct;
+        period.resets_at = (end_ms > 0) ? static_cast<time_t>(end_ms / 1000)
+                                        : ::time(nullptr) + 86400;
+    };
+    {
+        const mjson::Value* arr = root.Find("model_remains");
+        const mjson::Value* picked = nullptr;
+        if (arr != nullptr && arr->type == mjson::Value::T_ARRAY && !arr->array.empty())
+        {
+            for (const mjson::Value& entry : arr->array)
+            {
+                if (entry.type != mjson::Value::T_OBJECT) continue;
+                std::string name;
+                entry.GetString("model_name", name);
+                if (name == "general") { picked = &entry; break; }
+            }
+            if (picked == nullptr) picked = &arr->array.front();
+        }
+        double interval_end_ms = 0;
+        double weekly_end_ms = 0;
+        if (picked != nullptr)
+        {
+            try_number(picked, "end_time", interval_end_ms);
+            try_number(picked, "weekly_end_time", weekly_end_ms);
+        }
+
+        if (utilization_5h >= 0)
+            fill_window(result.data.five_hour, utilization_5h, interval_end_ms);
+        if (utilization_7d >= 0)
+            fill_window(result.data.seven_day, utilization_7d, weekly_end_ms);
+    }
+
+    result.status = Status::Ok;
+    result.message.clear();
+    return true;
+}
 
 std::wstring GetCredentialsPath()
 {
@@ -435,7 +770,7 @@ bool TryDemoData(Data& out)
     return true;
 }
 
-Result Fetch()
+Result Fetch(const ProviderConfig& cfg)
 {
     Result result;
 
@@ -443,6 +778,41 @@ Result Fetch()
     {
         result.status = Status::Ok;
         return result;
+    }
+
+    // mode=official：强制走 OAuth，不管 BASE_URL 指向哪里（用户切回官方时用）。
+    if (cfg.mode == ProviderMode::Official)
+    {
+        // 直接走下面的 OAuth 取数逻辑——跳到 fallthrough
+    }
+    else
+    {
+        // mode=minimax 或 auto：先看 BASE_URL。
+        const std::wstring anthropic_base = GetEnvVar(L"ANTHROPIC_BASE_URL");
+
+        const bool looks_official =
+            (cfg.mode == ProviderMode::Official) ||
+            (!anthropic_base.empty() &&
+             anthropic_base.find(L"anthropic.com") != std::wstring::npos);
+
+        if (!looks_official)
+        {
+            // 已知提供方：minimaxi.com — GET https://api.minimaxi.com/v1/token_plan/remains
+            // Authorization: Bearer <token>，返回 model_remains[] 额度数组。
+            if (TryFetchMinimax(anthropic_base, cfg, result))
+                return result;
+
+            // 没启用 minimax 但 BASE_URL 指向别处——给 ThirdParty 兜底
+            // （仅 auto 模式会到这里，minimax 模式下 token 缺失应让 TryFetchMinimax 报原因）
+            if (cfg.mode == ProviderMode::Auto && !anthropic_base.empty())
+            {
+                result.status = Status::ThirdParty;
+                result.base_url = anthropic_base;
+                result.message = L"检测到 ANTHROPIC_BASE_URL 指向非 Anthropic 官方端点。"
+                                 L"三方模型不走 OAuth 用量接口，本插件无法读取额度。";
+                return result;
+            }
+        }
     }
 
     const std::wstring credentials_path = GetCredentialsPath();

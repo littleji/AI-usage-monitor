@@ -151,6 +151,9 @@ private:
 
     void BuildTooltip(const usage::Snapshot& snapshot, time_t now);
 
+    /** 写入 [provider] mode 并立即重新读取配置 + 触发一次刷新 */
+    void SwitchProviderMode(const wchar_t* mode_value);
+
     CTerminalStatusItem m_item_terminals{ *this };
     CUsageItem m_item_five_hour{ *this, CUsageItem::K_FIVE_HOUR };
     CUsageItem m_item_seven_day{ *this, CUsageItem::K_SEVEN_DAY };

@@ -27,6 +27,7 @@ struct Snapshot
 
     Status last_status{ Status::NetworkError };
     std::wstring last_error;        /**< 最近一次失败的描述；成功时为空 */
+    std::wstring base_url;          /**< 三方模型场景下 ANTHROPIC_BASE_URL 的值；其它场景为空 */
     bool fetching{ false };         /**< 是否有请求正在进行 */
 };
 
@@ -37,6 +38,9 @@ public:
 
     /** 从 <config_dir>\ClaudeUsage.ini 读取配置。可在 Start 之前调用。 */
     void LoadConfig(const std::wstring& config_dir);
+
+    /** 重新读取上一次 LoadConfig 用过的 ini（用于「切换 provider」后即时生效） */
+    void ReloadConfig();
 
     /** 启动后台线程（重复调用无副作用） */
     void Start();
@@ -49,6 +53,9 @@ public:
 
     /** 取当前快照 */
     Snapshot GetSnapshot() const;
+
+    /** 当前生效的 provider 配置（供 UI 展示当前选中的 mode） */
+    ProviderConfig GetProviderConfig() const;
 
     int GetRefreshInterval() const
     {
@@ -78,6 +85,9 @@ private:
     // LoadConfig 在界面线程调用，取数线程会读它，因此用 Interlocked 访问。
     mutable volatile LONG m_refresh_interval{ 60 };   /**< 成功后的刷新间隔（秒） */
     std::wstring m_config_path;
+
+    /** 提供方选择 + minimax 专用配置；LoadConfig 后再设进去，后台线程读。 */
+    ProviderConfig m_provider_cfg{};
 };
 
 }   // namespace usage

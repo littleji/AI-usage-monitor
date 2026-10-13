@@ -1,6 +1,7 @@
 #include "UsageService.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace usage {
 namespace {
@@ -78,6 +79,32 @@ void Service::LoadConfig(const std::wstring& config_dir)
     wchar_t buffer[16]{};
     _snwprintf_s(buffer, _TRUNCATE, L"%d", clamped);
     ::WritePrivateProfileStringW(L"general", L"refresh_interval", buffer, path.c_str());
+
+    // [provider] mode = auto|official|minimax
+    wchar_t mode_buf[32]{};
+    ::GetPrivateProfileStringW(L"provider", L"mode", L"auto",
+                                mode_buf, ARRAYSIZE(mode_buf), path.c_str());
+    ProviderMode new_mode = ProviderMode::Auto;
+    if (_wcsicmp(mode_buf, L"official") == 0) new_mode = ProviderMode::Official;
+    else if (_wcsicmp(mode_buf, L"minimax") == 0) new_mode = ProviderMode::Minimax;
+    ::WritePrivateProfileStringW(L"provider", L"mode", mode_buf, path.c_str());
+
+    // [minimax] host = api.minimaxi.com（默认 www.minimaxi.com，抽不到 host 时兜底）
+    //             token = <bearer>（留空时回退到 env var）
+    wchar_t host_buf[256]{};
+    ::GetPrivateProfileStringW(L"minimax", L"host", L"",
+                                host_buf, ARRAYSIZE(host_buf), path.c_str());
+    wchar_t token_buf[1024]{};
+    ::GetPrivateProfileStringW(L"minimax", L"token", L"",
+                                token_buf, ARRAYSIZE(token_buf), path.c_str());
+
+    {
+        ::EnterCriticalSection(&m_lock);
+        m_provider_cfg.mode = new_mode;
+        m_provider_cfg.minimax_host = host_buf;
+        m_provider_cfg.minimax_token = token_buf;
+        ::LeaveCriticalSection(&m_lock);
+    }
 }
 
 void Service::Start()
@@ -117,6 +144,28 @@ Snapshot Service::GetSnapshot() const
     return copy;
 }
 
+ProviderConfig Service::GetProviderConfig() const
+{
+    ::EnterCriticalSection(&m_lock);
+    ProviderConfig copy = m_provider_cfg;
+    ::LeaveCriticalSection(&m_lock);
+    return copy;
+}
+
+void Service::ReloadConfig()
+{
+    if (m_config_path.empty())
+        return;
+    // 复用 LoadConfig 的读取逻辑——它已经把每个键写到 ini 里，
+    // 但我们并不重新发现 config_dir，所以从 m_config_path 抽目录名传回去。
+    std::wstring dir = m_config_path;
+    while (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/')
+        dir.pop_back();
+    if (!dir.empty())
+        dir.pop_back();
+    LoadConfig(dir);
+}
+
 DWORD WINAPI Service::ThreadProc(LPVOID param)
 {
     static_cast<Service*>(param)->Run();
@@ -129,11 +178,19 @@ int Service::FetchOnce()
     m_snapshot.fetching = true;
     ::LeaveCriticalSection(&m_lock);
 
-    Result result = Fetch();
+    ProviderConfig cfg;
+    {
+        ::EnterCriticalSection(&m_lock);
+        cfg = m_provider_cfg;
+        ::LeaveCriticalSection(&m_lock);
+    }
+
+    Result result = Fetch(cfg);
 
     ::EnterCriticalSection(&m_lock);
     m_snapshot.fetching = false;
     m_snapshot.last_status = result.status;
+    m_snapshot.base_url = result.base_url;
     if (result.status == Status::Ok)
     {
         m_snapshot.data = result.data;
@@ -188,9 +245,17 @@ void Service::Run()
         {
             ::EnterCriticalSection(&m_lock);
             const bool failed = (m_snapshot.last_status != Status::Ok);
+            const bool third_party = (m_snapshot.last_status == Status::ThirdParty);
             ::LeaveCriticalSection(&m_lock);
 
-            if (failed)
+            if (third_party)
+            {
+                // 三方模型场景：HTTP 调用已经在 Fetch() 里直接 return，不会真正
+                // 出门。这里把下次重试拖到上限（1 小时），免得每 5 分钟白醒一次
+                // 重新读环境变量。环境变量改了最多 1 小时后生效。
+                delay_seconds = kMaxRefreshInterval;
+            }
+            else if (failed)
             {
                 // 服务端明确给了 Retry-After 就照做，否则用指数退避
                 delay_seconds = (retry_after > 0)

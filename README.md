@@ -116,34 +116,41 @@ is running the item reads `No AI running` instead of sitting empty.
 
 ### Setting up the hooks
 
-1. The script the hooks call ships in this repo: `tools\claude-hook-status.ps1`.
+1. The hooks call `claude-hook-status.exe`, a tiny native program shipped in the release
+   zip next to the DLL (or built by `build.ps1` into `build\<arch>-Release\`). It starts in
+   about 20 ms, versus roughly 400 ms for a PowerShell script — this matters because
+   `PostToolUse` runs on every single tool call.
 2. Add this to the `hooks` section of `%USERPROFILE%\.claude\settings.json`, replacing
-   `<repo>` with this repository's actual path. If you already have hooks configured,
-   append these entries to the matching event arrays rather than replacing the block.
+   `<dir>` with the folder containing `claude-hook-status.exe`. If you already have hooks
+   configured, append these entries to the matching event arrays rather than replacing the
+   block.
 
 ```jsonc
 {
   "hooks": {
     "SessionStart": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event SessionStart" } ] }
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" SessionStart" } ] }
     ],
     "UserPromptSubmit": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event UserPromptSubmit" } ] }
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" UserPromptSubmit" } ] }
     ],
-    "PreToolUse": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event PreToolUse" } ] }
+    "PostToolUse": [
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" PostToolUse" } ] }
+    ],
+    "PostToolUseFailure": [
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" PostToolUseFailure" } ] }
     ],
     "Notification": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event Notification" } ] }
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" Notification" } ] }
     ],
     "Stop": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event Stop" } ] }
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" Stop" } ] }
     ],
     "StopFailure": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event StopFailure" } ] }
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" StopFailure" } ] }
     ],
     "SessionEnd": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event SessionEnd" } ] }
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" SessionEnd" } ] }
     ]
   }
 }
@@ -151,6 +158,10 @@ is running the item reads `No AI running` instead of sitting empty.
 
 3. Restart any Claude Code terminals that are already open — hooks only take effect in
    new sessions.
+
+`tools\claude-hook-status.ps1` does the same job and remains as a fallback if you can't
+use the exe (`powershell -NoProfile -ExecutionPolicy Bypass -File "<repo>\tools\claude-hook-status.ps1" -Event <Event>`),
+at the cost of the slower startup on every event.
 
 Every terminal you open now adds a dot. Exiting normally (`/exit`, Ctrl+D) fires
 `SessionEnd` and cleans up its state file; killing the window instead is also handled —
@@ -166,9 +177,9 @@ cd <repo>
 .\build.ps1 -Install 'D:\tools\TrafficMonitor\plugins' -SetupHooks -SetupWatchdog
 ```
 
-`-SetupHooks` copies `tools\claude-hook-status.ps1` next to the DLL and merges the seven
-hooks into `%USERPROFILE%\.claude\settings.json` (idempotent — existing entries for this
-script are skipped, other hooks preserved). `-SetupWatchdog` registers a per-minute
+`-SetupHooks` copies `claude-hook-status.exe` next to the DLL and merges the eight hooks
+into `%USERPROFILE%\.claude\settings.json` (idempotent — this plugin's previous entries,
+including old `.ps1` ones, are replaced; other hooks are preserved). `-SetupWatchdog` registers a per-minute
 scheduled task — only needed for third-party model users.
 
 ### When routing through a third-party model (self-hosted gateway / OpenRouter / GLM / Kimi / etc.)
@@ -176,7 +187,7 @@ scheduled task — only needed for third-party model users.
 Against the official Anthropic API, `Stop` fires almost every time and dots cycle through
 colors cleanly. Third-party gateways occasionally swallow `stop_reason` or close the
 stream early, so the client never recognises the end of the turn and never emits `Stop` —
-the dot sticks on blue forever. `claude-hook-status.ps1` already does piggyback cleanup:
+the dot sticks on blue forever. The hook command already does piggyback cleanup:
 each time any hook event fires it scans the status directory and flips any thinking
 state older than 5 minutes to done. No extra process, no terminal flash. Next time
 you type a prompt in that terminal, the previous stuck turn gets cleaned up.
@@ -199,6 +210,49 @@ Unregister-ScheduledTask -TaskName 'ClaudeThinkingWatchdog' -Confirm:$false
 
 `-WindowStyle Hidden` suppresses the per-minute PowerShell window flash — but hidden
 windows can swallow errors on some PowerShell versions, so it's not the default.
+
+### When using a third-party usage endpoint (minimax, etc.)
+
+The OAuth usage endpoint lives only on the official `api.anthropic.com`; third-party
+gateways don't proxy it. The plugin has built-in fetchers for some providers:
+
+- minimax (`api.minimaxi.com` / `www.minimaxi.com`): `GET /v1/token_plan/remains`,
+  reads `model_remains[].current_interval_remaining_percent / current_weekly_remaining_percent`
+  to derive 5h / 7d utilization. The `general` model takes precedence over `video` etc.
+
+By default the plugin runs in **auto** mode: it inspects `ANTHROPIC_BASE_URL` —
+`anthropic.com` → official OAuth; `minimaxi.com` / `minimax.com` → minimax fetcher;
+anything else falls back to "third-party" (cannot read usage). Auto mode fails in two
+scenarios and you'll need to switch manually:
+
+1. TrafficMonitor is launched by Listary / a scheduled task / another launcher that
+   doesn't propagate `ANTHROPIC_AUTH_TOKEN` (anything below User/Machine scope is lost).
+2. You frequently swap between accounts (official / minimax).
+
+**Switching provider**: add `[provider]` and `[minimax]` sections to `ClaudeUsage.ini`,
+or pick from the right-click menu on the plugin item:
+
+```
+● minimax third-party      ← currently selected
+   Switch to Anthropic official
+   Switch to Auto mode
+Refresh usage now
+```
+
+ini config:
+
+```ini
+[provider]
+mode=minimax              ; auto | official | minimax
+
+[minimax]
+host=api.minimaxi.com     ; blank → derive from ANTHROPIC_BASE_URL, fall back to www.
+token=                    ; Bearer token; blank → fall back to ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY
+```
+
+After switching, the plugin re-reads the ini and triggers a refresh immediately —
+no need to restart TrafficMonitor. The active provider is shown on the first line
+of the tooltip (`Provider: minimax third-party`).
 
 Curious why each of those seven events is needed, or why the dots are hand-drawn with GDI
 instead of emoji? See **[docs/internals.md](docs/internals.md)**.
@@ -231,6 +285,13 @@ terminal_stale_minutes=360
 terminal_max_icons=12
 terminal_thinking_color=3B82F6
 terminal_idle_color=9E9E9E
+
+[provider]
+mode=auto                ; auto | official | minimax
+
+[minimax]
+host=                    ; blank → derive host from ANTHROPIC_BASE_URL
+token=                   ; blank → fall back to ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY
 ```
 
 <details>

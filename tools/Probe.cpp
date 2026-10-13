@@ -161,7 +161,7 @@ int LiveFetch()
     PrintLine(L"请求 https://api.anthropic.com/api/oauth/usage ...");
     PrintLine(L"");
 
-    const usage::Result result = usage::Fetch();
+    const usage::Result result = usage::Fetch(usage::ProviderConfig{});
     if (result.status != usage::Status::Ok)
     {
         PrintLine(L"取数失败：");

@@ -106,40 +106,50 @@ hooks 的用途：每次事件触发时，一个小脚本把当前会话的状�
 
 ### 配置 hooks
 
-1. hooks 调用的脚本已经在仓库里：`tools\claude-hook-status.ps1`。
-2. 把下面这段加进 `%USERPROFILE%\.claude\settings.json` 的 `hooks` 一节，把 `<repo>`
-   换成本仓库的实际路径。如果里面已经配了别的 hooks，追加到对应事件的数组里即可，
-   不用整块替换。
+1. hooks 调用的是 `claude-hook-status.exe`，一个很小的原生程序，发布 zip 里和 DLL
+   放在一起（自己用 `build.ps1` 构建的话在 `build\<arch>-Release\` 下）。它启动只要
+   20 毫秒左右，PowerShell 脚本要 400 毫秒上下——`PostToolUse` 每次工具调用都会跑，
+   这个差距很明显。
+2. 把下面这段加进 `%USERPROFILE%\.claude\settings.json` 的 `hooks` 一节，把 `<dir>`
+   换成 `claude-hook-status.exe` 所在的目录。如果里面已经配了别的 hooks，追加到对应
+   事件的数组里即可，不用整块替换。
 
 ```jsonc
 {
   "hooks": {
     "SessionStart": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event SessionStart" } ] }
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" SessionStart" } ] }
     ],
     "UserPromptSubmit": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event UserPromptSubmit" } ] }
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" UserPromptSubmit" } ] }
     ],
-    "PreToolUse": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event PreToolUse" } ] }
+    "PostToolUse": [
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" PostToolUse" } ] }
+    ],
+    "PostToolUseFailure": [
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" PostToolUseFailure" } ] }
     ],
     "Notification": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event Notification" } ] }
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" Notification" } ] }
     ],
     "Stop": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event Stop" } ] }
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" Stop" } ] }
     ],
     "StopFailure": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event StopFailure" } ] }
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" StopFailure" } ] }
     ],
     "SessionEnd": [
-      { "hooks": [ { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"<repo>\\tools\\claude-hook-status.ps1\" -Event SessionEnd" } ] }
+      { "hooks": [ { "type": "command", "command": "\"<dir>\\claude-hook-status.exe\" SessionEnd" } ] }
     ]
   }
 }
 ```
 
 3. 重启已经开着的 Claude Code 终端 —— hooks 只在新会话里生效。
+
+`tools\claude-hook-status.ps1` 功能相同，作为用不了 exe 时的备选保留
+（`powershell -NoProfile -ExecutionPolicy Bypass -File "<repo>\tools\claude-hook-status.ps1" -Event <事件名>`），
+代价是每个事件都要多等一次 PowerShell 启动。
 
 配置完成后，每开一个终端任务栏上就多一个圆点。正常退出（`/exit`、Ctrl+D）会触发
 `SessionEnd` 并清理状态文件；直接关窗口或强杀进程也不会留下残影，状态文件里记了终端的
@@ -153,15 +163,15 @@ cd <repo>
 .\build.ps1 -Install 'D:\tools\TrafficMonitor\plugins' -SetupHooks -SetupWatchdog
 ```
 
-`-SetupHooks` 把 `tools\claude-hook-status.ps1` 拷到安装目录并把七个 hooks 合并
-写入 `%USERPROFILE%\.claude\settings.json`(已存在的不重复加,其他来源的 hooks
-保留);`-SetupWatchdog` 注册每分钟执行一次的计划任务,见下面三方模型小节。
+`-SetupHooks` 把 `claude-hook-status.exe` 拷到安装目录并把八个 hooks 合并
+写入 `%USERPROFILE%\.claude\settings.json`(本插件之前写的条目、包括旧的 `.ps1`
+条目会被替换,其他来源的 hooks 保留);`-SetupWatchdog` 注册每分钟执行一次的计划任务,见下面三方模型小节。
 
 ### 用三方模型时（自建网关 / OpenRouter / GLM / Kimi 等）
 
 官方 Anthropic API 下 `Stop` 几乎必然触发，圆点颜色流转正常。三方网关偶尔会
 吞掉 `stop_reason` 或提前关流，客户端识别不到「一轮结束」就不发 `Stop`，
-圆点卡在蓝色一直不变绿。`claude-hook-status.ps1` 自身已经带 piggyback 看门狗：
+圆点卡在蓝色一直不变绿。hook 命令自身已经带 piggyback 看门狗：
 每次 hook 事件触发时顺手扫一遍状态目录，thinking 超 5 分钟没更新就翻 done。
 零额外进程，终端不闪——下次你在终端敲下一条 prompt 时，上一轮卡死的 thinking
 就被处理掉。
@@ -183,6 +193,47 @@ Unregister-ScheduledTask -TaskName 'ClaudeThinkingWatchdog' -Confirm:$false
 
 `-WindowStyle Hidden` 抑制每分钟一次的 powershell 窗口闪烁——但隐藏窗口下
 某些 PowerShell 版本会丢输出，可能报错窗口被吞掉，所以默认不开。
+
+### 用三方用量接口（minimax 等）
+
+OAuth 用量接口只挂在官方 `api.anthropic.com`，三方网关不会代理。
+本插件对部分三方提供方做了内建 fetcher：
+
+- minimax（`api.minimaxi.com` / `www.minimaxi.com`）：GET `/v1/token_plan/remains`，
+  读 `model_remains[].current_interval_remaining_percent / current_weekly_remaining_percent`
+  反推 5h / 7d 窗口利用率。响应里的 `general` 模型会优先于 `video` 等其他条目。
+
+默认走自动模式：插件看 `ANTHROPIC_BASE_URL`——是 `anthropic.com` 就走官方 OAuth，
+是 `minimaxi.com` / `minimax.com` 就走 minimax fetcher，其他三方给「三方」兜底。
+但在以下两种场景自动模式会失效，需要手动切换：
+
+1. TrafficMonitor 由 Listary / 计划任务 / 其他 launcher 拉起，进程里继承不到
+   `ANTHROPIC_AUTH_TOKEN`（这是 User/Machine 级以下的环境变量）。
+2. 想在不同账号（官方 / minimax）之间频繁切换。
+
+**手动切换 provider**：在 `ClaudeUsage.ini` 里加 `[provider]` 和 `[minimax]` 节，
+或直接在任务栏右键菜单里点：
+
+```
+● minimax 三方              ← 当前选中
+   切换到 Anthropic 官方
+   切换到自动模式
+立即刷新用量
+```
+
+ini 里配置如下：
+
+```ini
+[provider]
+mode=minimax             ; auto | official | minimax
+
+[minimax]
+host=api.minimaxi.com    ; 留空则从 ANTHROPIC_BASE_URL 抽，都抽不到用 www. 兜底
+token=                   ; Bearer token；留空回退到 ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY
+```
+
+切完一次后插件会重读 ini + 立即触发一次刷新，下次抓数就走新 provider，不用重启 TM。
+当前生效的 provider 在鼠标提示第一行能看到（`当前 provider：minimax 三方`）。
 
 想知道为什么这七个事件缺一不可、以及圆点为什么是 GDI 画出来而不是 emoji 字符？
 见 **[docs/internals.zh-CN.md](docs/internals.zh-CN.md)**。
@@ -215,6 +266,13 @@ terminal_stale_minutes=360
 terminal_max_icons=12
 terminal_thinking_color=3B82F6
 terminal_idle_color=9E9E9E
+
+[provider]
+mode=auto                ; auto | official | minimax
+
+[minimax]
+host=                    ; 默认走 BASE_URL 抽 host
+token=                   ; 留空回退到 ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY
 ```
 
 <details>
