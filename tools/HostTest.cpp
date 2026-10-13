@@ -360,27 +360,6 @@ int wmain(int argc, wchar_t* argv[])
         Check(::GetFileAttributesW(dead_pid_file.c_str()) != INVALID_FILE_ATTRIBUTES,
               L"死 pid 的状态文件在扫描前确实存在");
 
-        // f：Claude Code 自升级后晾在一边的旧版可执行文件，文件名形如
-        // claude.exe.old.<时间戳>.<pid>——系统层面 STILL_ACTIVE（这里用
-        // CREATE_SUSPENDED 的自身副本模拟），但应该被当成死进程，状态文件
-        // 照样被删掉，不等它真的退出
-        std::wstring fake_old_exe = status_config_dir + L"\\claude.exe.old.1790000000000.0.exe";
-        wchar_t self_exe[MAX_PATH]{};
-        ::GetModuleFileNameW(nullptr, self_exe, MAX_PATH);
-        ::CopyFileW(self_exe, fake_old_exe.c_str(), FALSE);
-        STARTUPINFOW old_si{ sizeof(old_si) };
-        PROCESS_INFORMATION old_pi{};
-        const BOOL old_spawned = ::CreateProcessW(fake_old_exe.c_str(), nullptr, nullptr, nullptr,
-                                                   FALSE, CREATE_SUSPENDED, nullptr, nullptr,
-                                                   &old_si, &old_pi);
-        Check(old_spawned != FALSE, L"模拟的旧版可执行文件进程起来了");
-        char old_json[256]{};
-        _snprintf_s(old_json, _TRUNCATE,
-            "{\"session_id\":\"ffffffff\",\"status\":\"idle\",\"updated_at\":9999999999,"
-            "\"pid\":%lu}", old_spawned ? old_pi.dwProcessId : 0);
-        write_status(L"f.json", old_json);
-        const std::wstring old_leftover_file = status_dir + L"\\f.json";
-
         ::SetEnvironmentVariableW(L"CLAUDE_CONFIG_DIR", status_config_dir.c_str());
         plugin->DataRequired();   // 第一次调用必定真正扫描（内部节流的计时器还没启动过）
         ::SetEnvironmentVariableW(L"CLAUDE_CONFIG_DIR", nullptr);
@@ -393,15 +372,6 @@ int wmain(int argc, wchar_t* argv[])
               L"有 cwd 的那条被保留了，即使它 updated_at 更早（不会把真会话顶掉）");
         Check(::GetFileAttributesW(lose_no_cwd_file.c_str()) == INVALID_FILE_ATTRIBUTES,
               L"没有 cwd 但 updated_at 更晚的那条被顶掉了（cwd 优先级比时间高）");
-        if (old_spawned)
-        {
-            Check(::GetFileAttributesW(old_leftover_file.c_str()) == INVALID_FILE_ATTRIBUTES,
-                  L"文件名带 .old. 的僵尸进程（STILL_ACTIVE）状态文件也被当成死进程删掉了");
-            ::TerminateProcess(old_pi.hProcess, 0);
-            ::CloseHandle(old_pi.hProcess);
-            ::CloseHandle(old_pi.hThread);
-        }
-        ::DeleteFileW(fake_old_exe.c_str());
 
         Line(std::wstring(L"    终端状态（8 个假文件，应剩 5 个：1 死 pid、2 组同 pid 去重）"
                           L"GetItemValueText = ") +

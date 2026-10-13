@@ -109,27 +109,18 @@ bool IsBetterForPid(const Entry& candidate, const Entry& current_best)
 }
 
 /**
- * 进程镜像路径是否是 Claude Code 自升级后改名晾在一边的旧版可执行文件
- * （形如 claude.exe.old.<时间戳>.<pid>）。这类进程升级时本该退出，但实测
- * 会卡成僵尸：PID 依然 STILL_ACTIVE，状态文件停在几天前的 idle/done 不再
- * 更新，任务栏圆点跟着常驻。文件名里带 ".old." 就不是真终端会话，不等它
- * 自然退出，直接当死进程处理。
- */
-bool IsOldUpdaterLeftover(HANDLE process)
-{
-    wchar_t path[MAX_PATH]{};
-    DWORD size = MAX_PATH;
-    if (!::QueryFullProcessImageNameW(process, 0, path, &size))
-        return false;
-    const std::wstring image(path, size);
-    const size_t slash = image.find_last_of(L"\\/");
-    const std::wstring filename = slash == std::wstring::npos ? image : image.substr(slash + 1);
-    return filename.find(L".old.") != std::wstring::npos;
-}
-
-/**
  * 拥有这个终端的进程是否还活着。pid==0（旧格式文件，没记录 pid）时无法判断，
  * 返回 true 交给调用方走 updated_at 超时兜底，不误删。
+ *
+ * 之前这里额外查过 QueryFullProcessImageNameW，把镜像文件名带 ".old." 的
+ * 进程当成自升级后卡住的僵尸直接判死——这个判断已经证实不安全，撤掉了：
+ * Claude Code 自升级是把正在跑的 exe 原地改名腾位置（标准的"运行中文件
+ * 改名"手法），哪怕是活着的前台会话，改名瞬间 QueryFullProcessImageNameW
+ * （内核态、实时）就会看到 ".old." 文件名，跟真正退不出来的僵尸长得一样；
+ * Get-Process/.NET 看到的是进程加载时缓存的名字，不会变，所以表面上"正常"，
+ * 这也是当初误判这条规则可靠的原因。文件名这个信号本身分不清"真僵尸"和
+ * "活着但被自升级改了名的当前会话"，实测直接删掉了正在用的终端的状态文件。
+ * 真正的僵尸进程目前只能手动按 pid 清（Stop-Process）。
  */
 bool IsProcessAlive(unsigned long pid)
 {
@@ -140,11 +131,6 @@ bool IsProcessAlive(unsigned long pid)
         return false;   // 打不开：进程已经不存在了（PID 有极小概率被别的进程复用，可接受）
     DWORD exit_code = 0;
     const bool got_exit_code = ::GetExitCodeProcess(process, &exit_code) != FALSE;
-    if (got_exit_code && exit_code == STILL_ACTIVE && IsOldUpdaterLeftover(process))
-    {
-        ::CloseHandle(process);
-        return false;
-    }
     ::CloseHandle(process);
     return got_exit_code && exit_code == STILL_ACTIVE;
 }
