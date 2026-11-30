@@ -1,10 +1,10 @@
 <div align="center">
 
-# Claude Usage Monitor
+# AI Usage Monitor (Claude Usage Monitor)
 
-**把 Claude Code 的额度、以及每个终端正在干什么，直接显示在 Windows 任务栏上。**
+**把 Claude、MiniMax、Google Antigravity (`agy`：Gemini / Claude / GPT) 等多个 AI 模型的额度，以及每个 AI 终端正在干什么，直接显示在 Windows 任务栏上。**
 
-一个自包含的 [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) 插件 DLL。
+一个自包含的 [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) 插件 DLL（在插件管理中显示为 **AI 用量监控**）。
 不需要 Node.js，不需要浏览器，不需要二次登录。
 
 [![Release](https://img.shields.io/github/v/release/littleji/claude-usage-monitor?style=flat-square)](https://github.com/littleji/claude-usage-monitor/releases/latest)
@@ -40,27 +40,37 @@
 
 ## 功能
 
+- **🤖 多 AI 模型与提供方监测** —— 原生支持 **Anthropic Claude 官方**、**Google Antigravity CLI (`agy`，覆盖 Gemini 与 Claude/GPT 等 `3p-*` 模型)**、**MiniMax**，并兼容 OpenRouter / GLM / Kimi / 自建网关等三方模型的终端状态监测。支持自动识别、右键切换，或把 Claude 与 `agy` 额度并排显示在任务栏上。
 - **🔋 任务栏上的实时额度** —— 5 小时和 7 天两个窗口的已用百分比，加上到重置的倒计时。
-  倒计时在本地每秒刷新，接口每分钟才请求一次。
-- **🚦 每个终端一个状态圆点** —— 每个正在跑的 Claude Code 终端一个彩色圆点：
+  倒计时在本地每秒刷新，接口每分钟才请求一次（`agy` 直接读本地快照，零额外网络请求）。
+- **🚦 每个终端一个状态圆点** —— 每个正在跑的 Claude Code / `agy` 终端一个彩色圆点：
   🔵 正在思考 · 🟡 等你做决定 · 🟢 已完成 · 🔴 出错 · ⚪ 空闲。*（这是别的工具都没有的）*
 - **🎨 阈值配色 + 进度条** —— 60% 转黄、80% 转红，不看数字也能感知额度还剩多少。
-- **🔐 不需要任何额外凭据** —— 复用 Claude Code 已有的登录态，只发一个 `GET`，
-  用完立刻把 token 从内存里抹掉。不写日志、不落盘、不出现在鼠标提示里。
+- **🔐 不需要任何额外凭据** —— 复用本地 CLI 已有的登录态或官方 `statusLine` 快照，
+  token 用完立刻从内存抹掉，不写日志、不落盘、不出现在鼠标提示里。
 - **📦 单文件、零运行时** —— 就一个 DLL。HTTPS 走系统自带的 WinHTTP，JSON 用仓库内
   约 300 行的解析器，CRT 静态链接。扔进 `plugins\` 重启即可。
-- **🖱️ 信息量很足的鼠标提示** —— 绝对重置时刻、Opus / Sonnet 的 7 天分项额度、
-  额外用量、最近更新时间，以及取数失败时的具体原因。
+- **🖱️ 信息量很足的鼠标提示** —— 绝对重置时刻、Opus / Sonnet 分项额度、`agy` 全部配额桶
+  （`gemini-*`、`3p-*`）与 `AI Credits`、额外用量、最近更新时间，以及取数失败时的具体原因。
+
+## 支持的 AI 模型与提供方
+
+| 模型 / 提供方 | 5h / 7d 额度监测 | 终端状态圆点 | 数据来源与说明 |
+| --- | :---: | :---: | --- |
+| **Anthropic Claude 官方**（Claude Code） | ✅ | ✅ | 复用 Claude Code OAuth 登录态（`api.anthropic.com`），含 Opus / Sonnet 7 天分项与额外用量 |
+| **Google Antigravity CLI (`agy`)**<br>（Gemini / Claude / GPT 等 `3p-*` 模型） | ✅ | ✅ | 通过官方 `statusLine` 管道同步本地快照；独立任务栏项可与 Claude 并排显示，并按当前活跃模型自动匹配 `gemini-*` 或 `3p-*` 配额桶 |
+| **MiniMax**（`minimaxi.com`） | ✅ | ✅ | 内建 `/v1/token_plan/remains` 抓取器，支持按 `ANTHROPIC_BASE_URL` 自动识别或右键手动切换 |
+| **其他三方模型 / 网关**<br>（OpenRouter、GLM、Kimi、自建网关等） | — | ✅ | 通过 Claude Code hooks 监测状态圆点，内置卡死 `thinking` 超时自动翻 `done` 看门狗 |
 
 ## 和同类方案的对比
 
 | | **本插件** | [cship](https://github.com/stephenleo/cship) | [bemaru 插件](https://github.com/bemaru/trafficmonitor-ai-usage-plugin) |
 | --- | --- | --- | --- |
-| 数据来源 | OAuth 用量接口 | OAuth 用量接口 | claude.ai 页面 + Cookie |
+| 支持的 AI 模型 / 来源 | **Claude / MiniMax / Google agy (Gemini & 3p)** | Claude OAuth | claude.ai 页面 / Codex |
 | 运行时依赖 | **无** | Rust 二进制 | Node.js 22+、Edge/Chrome |
-| 登录方式 | 复用 Claude Code | 复用 Claude Code | 需要单独跑一次浏览器登录 |
+| 登录方式 | 复用本地 CLI | 复用 Claude Code | 需要单独跑一次浏览器登录 |
 | 常驻任务栏 | ✅ | ❌（终端里看） | ✅ |
-| 终端状态显示 | ✅ | ❌ | ❌ |
+| 终端状态显示 | ✅（Claude + agy） | ❌ | ❌ |
 | Codex 用量 | ❌ | ❌ | ✅ |
 
 本插件的 DLL 名和显示项 ID 都和 bemaru 插件不同，两者可以同时安装。
@@ -74,9 +84,11 @@
 1. 下载 **[最新版本](https://github.com/littleji/claude-usage-monitor/releases/latest)**，
    把解压出来的 `ClaudeUsageMonitor.dll` 放进 TrafficMonitor 的 `plugins` 目录
    （例如 `D:\tools\TrafficMonitor\plugins\`）。
-2. 重启 TrafficMonitor，「选项」→「插件管理」里就能看到 *Claude 用量监控*。
-3. 在「显示设置」（主窗口 / 任务栏窗口分别设置）里勾选
-   **Claude 5小时用量** 和 **Claude 7天用量**。
+2. 重启 TrafficMonitor，「选项」→「插件管理」里就能看到 *AI 用量监控*。
+3. 在「显示设置」（主窗口 / 任务栏窗口分别设置）里按需勾选：
+   - **Claude 5小时用量** / **Claude 7天用量**（支持自动或右键切换官方 / MiniMax / Google agy）
+   - **Google agy 5小时用量** / **Google agy 7天用量**（独立格子，可与 Claude 并排显示）
+   - **AI 终端状态 (Claude/agy)**（统一显示 Claude Code 与 `agy` 终端状态圆点）
 
 > ⚠️ DLL 的位数必须和 `TrafficMonitor.exe` 一致：常见的 64 位版本下载 `x64` 包，
 > 32 位版本下载 `x86` 包。
@@ -240,7 +252,7 @@ token=                   ; Bearer token；留空回退到 ANTHROPIC_AUTH_TOKEN /
 支持通过 `agy` 官方的 `statusLine` 机制（无需逆向私有端口、不读私密凭据、不产生额外网络请求）同步：
 
 - **独立任务栏额度项**：在 TrafficMonitor「显示设置」里勾选 **Google agy 5小时用量** 和 **Google agy 7天用量**，可与 Claude / minimax 同屏并排显示（也可在右键菜单切到 `Google agy` provider 复用原 5h/7d 格子）。
-- **鼠标提示全量配额桶**：自动展示订阅等级、当前模型、全部配额桶（如 `gemini-5h`、`gemini-weekly`、`claude-5h` 等）、`AI Credits` 剩余额度和估算费用；关闭 `agy` 后仍按上次快照在本地继续倒计时。
+- **鼠标提示全量配额桶**：自动展示订阅等级、当前模型、全部配额桶（如 `gemini-5h`、`gemini-weekly`、`3p-5h`、`3p-weekly` 等）、`AI Credits` 剩余额度和估算费用；当前活跃模型为 Claude / GPT 等第三方模型时自动优先匹配 `3p-*` 桶，关闭 `agy` 后仍按上次快照在本地继续倒计时。
 - **合并终端状态圆点**：运行中的 `agy` 终端会自动并入任务栏状态圆点（思考/等待工具确认/完成/出错），悬停提示带 `[agy]` 与当前模型标记，关闭终端自动按 PID 清理。
 
 一键安装并写入 `%USERPROFILE%\.gemini\antigravity-cli\settings.json`：
@@ -300,17 +312,26 @@ five_hour_label=5h
 five_hour_format={pct}% ({reset})
 seven_day_label=7d
 seven_day_format={pct}% ({reset})
+agy_five_hour_label=agy 5h
+agy_five_hour_format={pct}% ({reset})
+agy_seven_day_label=agy 7d
+agy_seven_day_format={pct}% ({reset})
 terminal_stale_minutes=360
 terminal_max_icons=12
 terminal_thinking_color=3B82F6
 terminal_idle_color=9E9E9E
 
 [provider]
-mode=auto                ; auto | official | minimax
+mode=auto                ; auto | official | minimax | agy
 
 [minimax]
 host=                    ; 默认走 BASE_URL 抽 host
 token=                   ; 留空回退到 ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY
+
+[agy]
+snapshot_path=           ; 默认 %USERPROFILE%\.gemini\antigravity-cli\quota-snapshot.json
+five_hour_bucket=        ; 留空按当前活跃模型自动选桶（如 gemini-5h / 3p-5h）
+seven_day_bucket=        ; 留空按当前活跃模型自动选桶（如 gemini-weekly / 3p-weekly）
 ```
 
 <details>

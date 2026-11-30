@@ -1,10 +1,10 @@
 <div align="center">
 
-# Claude Usage Monitor
+# AI Usage Monitor (Claude Usage Monitor)
 
-**Your Claude Code quota — and what every open terminal is doing — right on the Windows taskbar.**
+**Your Claude, MiniMax, and Google Antigravity (`agy`: Gemini / Claude / GPT) AI quotas — plus what every open AI terminal is doing — right on the Windows taskbar.**
 
-A single self-contained DLL for [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor).
+A single self-contained DLL for [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) (listed as **AI Usage Monitor** in Plugin Management).
 No Node.js, no browser, no second login.
 
 [![Release](https://img.shields.io/github/v/release/littleji/claude-usage-monitor?style=flat-square)](https://github.com/littleji/claude-usage-monitor/releases/latest)
@@ -42,31 +42,42 @@ Both now live on the taskbar. No alt-tabbing, no `/usage`, no browser tab.
 
 ## Features
 
+- **🤖 Multi-model & multi-provider monitoring** — built-in support for **Anthropic Claude official**, **Google Antigravity CLI (`agy`, covering Gemini and third-party `3p-*` Claude/GPT models)**, **MiniMax**, and terminal status monitoring for third-party gateways (OpenRouter, GLM, Kimi, self-hosted proxies). Auto-detect, switch from the right-click menu, or display Claude and `agy` quotas side-by-side on the taskbar.
 - **🔋 Live quota on the taskbar** — 5-hour and 7-day windows, percentage used plus a
-  live countdown to reset. The countdown ticks every second locally; the API is only
-  polled once a minute.
-- **🚦 Per-terminal status dots** — one colored dot per running Claude Code terminal:
+  live countdown to reset. The countdown ticks every second locally; APIs are polled at
+  most once a minute (`agy` reads a local snapshot with zero extra network requests).
+- **🚦 Per-terminal status dots** — one colored dot per running Claude Code / `agy` terminal:
   🔵 thinking · 🟡 waiting on you · 🟢 done · 🔴 errored · ⚪ idle. *(This is the part no
   other tool has.)*
 - **🎨 Threshold coloring + progress bar** — the bar turns yellow at 60% and red at 80%,
   so you can read your budget without reading a number.
-- **🔐 Zero extra credentials** — it reuses the login Claude Code already has, makes one
-  `GET`, and zeroes the token out of memory right after. Never logged, never cached,
-  never shown in the tooltip.
+- **🔐 Zero extra credentials** — reuses the local CLI login or official `statusLine`
+  snapshot, zeroes tokens out of memory right after use, and never logs or shows them in
+  the tooltip.
 - **📦 One file, no runtime** — a single DLL. HTTPS via the system's WinHTTP, JSON via a
   ~300-line parser in this repo, CRT statically linked. Drop it in `plugins\` and restart.
-- **🖱️ Rich tooltip** — absolute reset times, Opus/Sonnet 7-day sub-quotas, extra usage,
-  last update time, and the exact reason when a fetch fails.
+- **🖱️ Rich tooltip** — absolute reset times, Opus/Sonnet 7-day sub-quotas, all `agy`
+  quota buckets (`gemini-*`, `3p-*`) & `AI Credits`, extra usage, last update time, and
+  the exact reason when a fetch fails.
+
+## Supported AI Models & Providers
+
+| Model / Provider | 5h / 7d Quota | Terminal Status Dots | Data Source & Notes |
+| --- | :---: | :---: | --- |
+| **Anthropic Claude Official** (Claude Code) | ✅ | ✅ | Reuses Claude Code OAuth credentials (`api.anthropic.com`), including Opus / Sonnet 7-day sub-quotas and extra usage |
+| **Google Antigravity CLI (`agy`)**<br>(Gemini & `3p-*` Claude / GPT models) | ✅ | ✅ | Synced via official `statusLine` JSON pipe; dedicated taskbar items run side-by-side with Claude and auto-select `gemini-*` or `3p-*` buckets based on the active model |
+| **MiniMax** (`minimaxi.com`) | ✅ | ✅ | Built-in `/v1/token_plan/remains` fetcher, auto-detected from `ANTHROPIC_BASE_URL` or switched via right-click menu |
+| **Other 3rd-party Models / Gateways**<br>(OpenRouter, GLM, Kimi, custom gateways) | — | ✅ | Tracked via Claude Code hooks with built-in stale-`thinking` watchdog cleanup |
 
 ## How it compares
 
 | | **This plugin** | [cship](https://github.com/stephenleo/cship) | [bemaru plugin](https://github.com/bemaru/trafficmonitor-ai-usage-plugin) |
 | --- | --- | --- | --- |
-| Data source | OAuth usage API | OAuth usage API | claude.ai page + cookies |
+| Supported models / sources | **Claude / MiniMax / Google agy (Gemini & 3p)** | Claude OAuth | claude.ai page / Codex |
 | Runtime deps | **none** | Rust binary | Node.js 22+, Edge/Chrome |
-| Login | reuses Claude Code | reuses Claude Code | separate browser login |
+| Login | reuses local CLI | reuses Claude Code | separate browser login |
 | Lives on the taskbar | ✅ | ❌ (terminal) | ✅ |
-| Per-terminal status | ✅ | ❌ | ❌ |
+| Per-terminal status | ✅ (Claude + agy) | ❌ | ❌ |
 | Codex usage | ❌ | ❌ | ✅ |
 
 The DLL name and display-item IDs are distinct from the bemaru plugin, so both can be
@@ -81,10 +92,13 @@ installed side by side.
 1. Download **[the latest release](https://github.com/littleji/claude-usage-monitor/releases/latest)**
    and unzip `ClaudeUsageMonitor.dll` into TrafficMonitor's `plugins` folder
    (e.g. `D:\tools\TrafficMonitor\plugins\`).
-2. Restart TrafficMonitor. *Claude Usage Monitor* now appears under
+2. Restart TrafficMonitor. *AI Usage Monitor* now appears under
    **Options → Plugin Management**.
 3. In **Display settings** (configured separately for the main window and the taskbar
-   window), tick **Claude 5-hour usage** and **Claude 7-day usage**.
+   window), tick the items you want:
+   - **Claude 5-hour usage** / **Claude 7-day usage** (supports Auto or right-click switching across Anthropic official / MiniMax / Google agy)
+   - **Google agy 5h Usage** / **Google agy 7d Usage** (dedicated slots that sit side-by-side with Claude)
+   - **AI Terminal Status (Claude/agy)** (unified status dots for Claude Code and `agy` terminals)
 
 > ⚠️ The DLL's bitness must match `TrafficMonitor.exe` — grab the `x64` zip for the
 > normal 64-bit build, `x86` for the 32-bit one.
@@ -259,7 +273,7 @@ of the tooltip (`Provider: minimax third-party`).
 Uses the official `agy` `statusLine` JSON pipe (no undocumented local RPC probing, no credential reading, zero extra HTTP requests):
 
 - **Dedicated taskbar items**: Enable **Google agy 5h Usage** and **Google agy 7d Usage** in TrafficMonitor's Display Settings to show `agy` quotas side-by-side with Claude/minimax (or switch the existing 5h/7d slots via the right-click menu to `Google agy`).
-- **Full quota bucket tooltip**: Lists plan tier, active model, every reported quota bucket (`gemini-5h`, `gemini-weekly`, `claude-5h`, etc.), remaining AI credits, and estimated session cost. Even after `agy` exits, the last snapshot continues counting down locally.
+- **Full quota bucket tooltip**: Lists plan tier, active model, every reported quota bucket (`gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly`, etc.), remaining AI credits, and estimated session cost. When the active model is a third-party model (Claude / GPT), `3p-*` buckets are automatically preferred. Even after `agy` exits, the last snapshot continues counting down locally.
 - **Unified terminal status dots**: Active `agy` terminals appear alongside Claude Code dots (`thinking` / `waiting` on tool confirmation / `done` / `error`), tagged `[agy]` with model name in the tooltip, and auto-cleaned via PID when closed.
 
 One-command install & configuration (`%USERPROFILE%\.gemini\antigravity-cli\settings.json`):
@@ -268,7 +282,7 @@ One-command install & configuration (`%USERPROFILE%\.gemini\antigravity-cli\sett
 .\build.ps1 -Install 'D:\tools\TrafficMonitor\plugins' -SetupHooks -SetupAgy
 ```
 
-> If you already have a custom `statusLine.command`, `-SetupAgy` skips overwriting it unless `-ForceAgyStatusLine` is passed.
+> If you already have a custom `statusLine.command`, `-SetupAgy` skips overwriting it unless `-ForceAgyStatusLine` is passed. Note: on Windows, `agy` passes `statusLine.command` through `cmd /c`, which escapes embedded double quotes into `\"` — do **not** wrap the executable path in double quotes (for paths containing spaces, `-SetupAgy` automatically uses an 8.3 short path or generates a space-free `.cmd` wrapper).
 
 Test the local snapshot from CLI via `.\build\x64-Release\Probe.exe --agy`, or customize bucket selection under `[agy]` in `ClaudeUsage.ini`:
 
@@ -306,17 +320,26 @@ five_hour_label=5h
 five_hour_format={pct}% ({reset})
 seven_day_label=7d
 seven_day_format={pct}% ({reset})
+agy_five_hour_label=agy 5h
+agy_five_hour_format={pct}% ({reset})
+agy_seven_day_label=agy 7d
+agy_seven_day_format={pct}% ({reset})
 terminal_stale_minutes=360
 terminal_max_icons=12
 terminal_thinking_color=3B82F6
 terminal_idle_color=9E9E9E
 
 [provider]
-mode=auto                ; auto | official | minimax
+mode=auto                ; auto | official | minimax | agy
 
 [minimax]
 host=                    ; blank → derive host from ANTHROPIC_BASE_URL
 token=                   ; blank → fall back to ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY
+
+[agy]
+snapshot_path=           ; default: %USERPROFILE%\.gemini\antigravity-cli\quota-snapshot.json
+five_hour_bucket=        ; blank → auto-pick by active model (e.g. gemini-5h / 3p-5h)
+seven_day_bucket=        ; blank → auto-pick by active model (e.g. gemini-weekly / 3p-weekly)
 ```
 
 <details>
