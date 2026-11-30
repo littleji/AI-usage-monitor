@@ -103,20 +103,27 @@ so they get their own `terminal_thinking_color` / `terminal_idle_color` settings
 ## Why each hook event is watched
 
 The plugin can't see inside the Claude Code process, so state has to be reported. Each of
-the seven events earns its place:
+the eight events earns its place:
 
 **`StopFailure`, not just `Stop`.** `Stop` fires only when a turn ends *normally* and
 carries no error information at all. The actual failure signal — `rate_limit`,
 `overloaded`, `authentication_failed` and friends, arriving as `error_type` — appears only
 in `StopFailure`. Without it, the red state would be unreachable.
 
-**`PreToolUse` fixes a "stuck yellow, never turns blue" bug.** Approving a permission
-prompt doesn't trigger a new `UserPromptSubmit` — it isn't a new turn of user input, Claude
-is simply continuing the current one. So there was no event that could pull the state back
-from waiting to thinking, and the dot stayed yellow until the turn ended and `Stop` turned
-it green, which was wrong for the entire time Claude was actively working again.
-`PreToolUse` fires right before a tool actually runs, which is guaranteed once permission
-is granted, so it serves as the "yes, working again" signal.
+**`PostToolUse` / `PostToolUseFailure` fix a "stuck yellow, never turns blue" bug.**
+Approving a permission prompt or answering an `AskUserQuestion` doesn't trigger a new
+`UserPromptSubmit` — it isn't a new turn of user input, Claude is simply continuing the
+current one. So without another event, nothing pulls the state back from waiting to
+thinking, and the dot stays yellow until the turn ends and `Stop` turns it green, which is
+wrong for the entire time Claude is actively working again.
+
+An earlier version used `PreToolUse` for this, which doesn't work: the order is
+`PreToolUse` → permission prompt (`Notification`) → user approves → tool runs →
+`PostToolUse`. `PreToolUse` has already fired before the prompt appears and doesn't fire
+again after approval. `PostToolUse` (or `PostToolUseFailure` when the tool errors) fires
+after the user has decided and the tool has finished, so it is the real "working again"
+signal. A `PostToolUseFailure` with `is_interrupt: true` means the user pressed Esc and the
+turn is over, so it is ignored.
 
 **`Notification` is not treated as a single state.** Its `notification_type` values are
 varied (`permission_prompt`, `idle_prompt`, `auth_success`, `elicitation_*`,

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     构建 TrafficMonitor 的 Claude 用量监控插件。
 
@@ -40,8 +40,16 @@ param(
     [switch]$Zip,
 
     # 配合 -Install 使用：把 tools\claude-hook-status.ps1 拷到安装目录并在
-    # %USERPROFILE%\.claude\settings.json 里注册七个 hooks（幂等，已存在则跳过）。
+    # %USERPROFILE%\.claude\settings.json 里注册八个 hooks（幂等，已存在则跳过）。
     [switch]$SetupHooks,
+
+    # 配合 -Install 使用：在 %USERPROFILE%\.gemini\antigravity-cli\settings.json 中
+    # 配置官方 statusLine 回调（指向 claude-hook-status.exe AgyStatusLine，保留默认状态栏），
+    # 启用 Google 本地 agy 额度快照与终端状态圆点支持。
+    [switch]$SetupAgy,
+
+    # 配合 -SetupAgy 使用：若用户已有自定义的 statusLine 命令，显式覆盖为本插件。
+    [switch]$ForceAgyStatusLine,
 
     # 配合 -Install 使用：把 tools\claude-thinking-watchdog.ps1 拷到安装目录
     # 并注册每分钟执行的计划任务。一般三方模型用户不需要——hook 脚本本身已经
@@ -146,11 +154,12 @@ function Import-VcVars {
 }
 
 # 把 hooks 注册进 %USERPROFILE%\.claude\settings.json：合并写入而不是覆盖——
-# 已经有的事件 / 其他来源的 hooks 全保留。幂等：脚本路径匹配且事件名匹配就
-# 当成已经装过，直接跳过；路径不一致（旧路径迁移）才追加新的并打 warning。
+# 其他来源的 hooks 全保留。本插件自己的旧 hook（command 里含 claude-hook-status，
+# 不管是旧的 ps1 版本、旧安装路径还是已经废弃的 PreToolUse）先全部摘掉，再按
+# 当前事件列表重新写入，所以重复运行是幂等的，也顺带完成 ps1 -> exe 的迁移。
 function Install-ClaudeHooks {
     param(
-        [string]$ScriptPath,
+        [string]$ExePath,
         [string]$SettingsPath = (Join-Path $env:USERPROFILE '.claude\settings.json')
     )
     $settingsDir = Split-Path $settingsPath -Parent
@@ -170,64 +179,114 @@ function Install-ClaudeHooks {
     }
     if (-not $settings.ContainsKey('hooks')) { $settings['hooks'] = @{} }
 
-    # 修复旧版本写错的占位符：build.ps1 的某个中间版本在 PowerShell 双引号
-    # 字符串里写了 "{{Event}}"，本意是像 .NET 那样转义成 "{Event}"，但 PS
-    # 双引号里 {} 是字面字符，结果写进 settings.json 的是 "-Event {Event}"，
-    # Claude Code 把整个字符串作为参数原样传进来，脚本收到的事件名变成
-    # 字面 "{Event}"，$statusMap 里查不到，整条链路就废了。检测并替换掉：
-    # 对每个事件，把 command 里残留的 "{Event}" 换成当前事件名。
-    foreach ($ev in @('SessionStart','UserPromptSubmit','PreToolUse','Notification','Stop','StopFailure','SessionEnd')) {
-        if (-not $settings['hooks'].ContainsKey($ev)) { continue }
-        foreach ($group in $settings['hooks'][$ev]) {
-            if (-not $group.hooks) { continue }
-            foreach ($h in $group.hooks) {
-                if ($h.command -and $h.command -like '*{-Event}*') {
-                    $h.command = $h.command -replace '\{Event\}', $ev
-                }
+    # 摘掉本插件的旧 hook：只动 command 含 claude-hook-status 的那几条，
+    # 同一组里别的 hook 原样保留；摘空的组、摘空的事件一并删掉。
+    $removed = 0
+    foreach ($ev in @($settings['hooks'].Keys)) {
+        $keptGroups = @()
+        foreach ($group in @($settings['hooks'][$ev])) {
+            if (-not $group.hooks) { $keptGroups += ,$group; continue }
+            $keptHooks = @($group.hooks | Where-Object {
+                -not ($_.command -and $_.command -like '*claude-hook-status*')
+            })
+            $removed += @($group.hooks).Count - $keptHooks.Count
+            if ($keptHooks.Count -gt 0) {
+                $group.hooks = $keptHooks
+                $keptGroups += ,$group
             }
         }
+        if ($keptGroups.Count -gt 0) { $settings['hooks'][$ev] = $keptGroups }
+        else { $settings['hooks'].Remove($ev) }
     }
 
-    $events = 'SessionStart','UserPromptSubmit','PreToolUse','Notification','Stop','StopFailure','SessionEnd'
-    # {Event} 是占位符,后面 -replace 把它换成真实事件名。PowerShell 双引号
-    # 字符串里 {} 是字面字符,不用像 format-string 那样写 {{}}
-    $psCommand = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`" -Event {Event}"
-
-    $added = 0; $skipped = 0
+    # 用 PostToolUse 而不是 PreToolUse：PreToolUse 在权限弹框之前就触发了，
+    # 用户批准后不会再来一次，没法把 waiting（黄）拉回 thinking（蓝）。
+    # 详见 tools\claude-hook-status.ps1 顶部说明。
+    $events = 'SessionStart','UserPromptSubmit','PostToolUse','PostToolUseFailure','Notification','Stop','StopFailure','SessionEnd'
     foreach ($ev in $events) {
         if (-not $settings['hooks'].ContainsKey($ev)) { $settings['hooks'][$ev] = @() }
         $entry = [ordered]@{
             hooks = @(
                 [ordered]@{
                     type    = 'command'
-                    command = $psCommand -replace '\{Event\}', $ev
+                    command = "`"$ExePath`" $ev"
                 }
             )
         }
-        # 匹配：已存在任何一条 hook 的 command 同时含此脚本路径和此事件名 -> 跳过
-        $already = $false
-        foreach ($group in $settings['hooks'][$ev]) {
-            if (-not $group.hooks) { continue }
-            foreach ($h in $group.hooks) {
-                if ($h.command -and $h.command -like "*`"$ScriptPath`"*" -and $h.command -like "*-Event $ev*") {
-                    $already = $true; break
-                }
-            }
-            if ($already) { break }
-        }
-        if ($already) {
-            $skipped++
-            continue
-        }
-        $settings['hooks'][$ev] += ,$entry
-        $added++
+        $settings['hooks'][$ev] = @($settings['hooks'][$ev]) + ,$entry
     }
 
-    # hashtable 转回 JSON：用深度 -2 让 @{} 渲染成 {}，@() 渲染成 []
     $json = $settings | ConvertTo-Json -Depth 10
     [System.IO.File]::WriteAllText($settingsPath, $json, [System.Text.UTF8Encoding]::new($false))
-    Write-Host "Hooks: 新增 $added 个事件, 跳过 $skipped 个已存在" -ForegroundColor Green
+    Write-Host "Hooks: 移除旧条目 $removed 个，写入 $($events.Count) 个事件 -> $ExePath" -ForegroundColor Green
     Write-Host "请重启已开的 Claude Code 终端 —— hooks 只在新会话里生效。" -ForegroundColor Yellow
+}
+
+function Install-AgyStatusLine {
+    param(
+        [string]$ExePath,
+        [switch]$Force,
+        [string]$SettingsPath = (Join-Path $env:USERPROFILE '.gemini\antigravity-cli\settings.json')
+    )
+    $settingsDir = Split-Path $SettingsPath -Parent
+    if (-not (Test-Path $settingsDir)) {
+        New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+    }
+
+    if (Test-Path $SettingsPath) {
+        $raw = Get-Content -Path $SettingsPath -Raw -Encoding utf8
+        try {
+            $settings = $raw | ConvertFrom-Json -AsHashtable
+        } catch {
+            throw "agy settings.json 不是合法的 JSON：$SettingsPath。请先备份再修正格式后重试。"
+        }
+    } else {
+        $settings = @{}
+    }
+
+    $existingCmd = $null
+    if ($settings.ContainsKey('statusLine') -and $settings['statusLine'] -is [System.Collections.IDictionary]) {
+        $existingCmd = $settings['statusLine']['command']
+    }
+    if ($existingCmd -and ($existingCmd -notlike '*claude-hook-status*') -and (-not $Force)) {
+        Write-Host "AGY statusLine 已配置为其他自定义命令：$existingCmd" -ForegroundColor Yellow
+        Write-Host "为避免覆盖你的自定义脚本，已跳过写入；如需覆盖请加 -ForceAgyStatusLine。" -ForegroundColor Yellow
+        return
+    }
+
+    # Windows 下 agy 通过 Go 的 exec.Command("cmd", "/c", command) 执行 statusLine，
+    # 参数里的双引号会被转义成 \" 导致 cmd.exe 报 "'\"...\"' is not recognized"。
+    # 因此不能在 command 里嵌双引号；若路径含空格则优先转为 8.3 短路径，再不行则生成无空格的 .cmd 包装脚本。
+    $effectiveExe = $ExePath
+    if ($effectiveExe -match '\s') {
+        try {
+            $fso = New-Object -ComObject Scripting.FileSystemObject
+            $short = $fso.GetFile($ExePath).ShortPath
+            if ($short -and ($short -notmatch '\s')) {
+                $effectiveExe = $short
+            }
+        } catch {}
+    }
+    if ($effectiveExe -match '\s') {
+        $shimPath = Join-Path $settingsDir 'agy-statusline.cmd'
+        $shimBody = "@echo off`r`n`"$ExePath`" AgyStatusLine`r`n"
+        [System.IO.File]::WriteAllText($shimPath, $shimBody, [System.Text.UTF8Encoding]::new($false))
+        $cmdLine = '~/.gemini/antigravity-cli/agy-statusline.cmd'
+    } else {
+        $cmdLine = "$effectiveExe AgyStatusLine"
+    }
+
+    $settings['statusLine'] = [ordered]@{
+        type               = 'command'
+        command            = $cmdLine
+        stack_with_default = $true
+        enabled            = $true
+    }
+
+    $json = $settings | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($SettingsPath, $json, [System.Text.UTF8Encoding]::new($false))
+    Write-Host "AGY statusLine: 已写入 $SettingsPath -> $cmdLine" -ForegroundColor Green
+    Write-Host "请重启已开的 agy 终端（或输入 /statusline enable）以开始同步额度与状态。" -ForegroundColor Yellow
 }
 
 function Install-ClaudeWatchdog {
@@ -284,6 +343,7 @@ $dllSources = @(
     "$root\src\ClaudeUsagePlugin.cpp",
     "$root\src\UsageService.cpp",
     "$root\src\UsageApi.cpp",
+    "$root\src\AgyUsage.cpp",
     "$root\src\DisplayConfig.cpp",
     "$root\src\TerminalStatus.cpp",
     "$root\src\TimeUtil.cpp",
@@ -302,10 +362,21 @@ Write-Host "编译插件 -> $dllPath" -ForegroundColor Cyan
     ForEach-Object { Write-Host $_ }
 if ($LASTEXITCODE -ne 0) { throw "插件编译失败（退出码 $LASTEXITCODE）。" }
 
+# hook 命令：原生 exe 替代 powershell 脚本，每次事件省掉几百毫秒的 powershell 启动。
+# /SUBSYSTEM:WINDOWS 保证被 Claude Code 拉起时不闪控制台窗口，入口仍用 wmain。
+$hookExePath = Join-Path $outDir 'claude-hook-status.exe'
+Write-Host "编译 hook 命令 -> $hookExePath" -ForegroundColor Cyan
+& cl @commonFlags "$root\tools\ClaudeHookStatus.cpp" "$root\src\Json.cpp" `
+    /link @linkOpt "/OUT:$hookExePath" /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup `
+    kernel32.lib ole32.lib 2>&1 |
+    ForEach-Object { Write-Host $_ }
+if ($LASTEXITCODE -ne 0) { throw "hook 命令编译失败（退出码 $LASTEXITCODE）。" }
+
 if (-not $SkipProbe) {
     $probeSources = @(
         "$root\tools\Probe.cpp",
         "$root\src\UsageApi.cpp",
+        "$root\src\AgyUsage.cpp",
         "$root\src\DisplayConfig.cpp",
         "$root\src\TimeUtil.cpp",
         "$root\src\Json.cpp"
@@ -334,10 +405,10 @@ Get-ChildItem $outDir -File | Where-Object { $_.Extension -in '.dll', '.exe', '.
     Format-Table -AutoSize | Out-String | Write-Host
 
 if ($Zip) {
-    # 只打包 DLL 本身：装插件只需要这一个文件，塞探针/pdb 进去只会让用户糊涂
+    # 只打包 DLL 和 hook 命令：塞探针/pdb 进去只会让用户糊涂
     $zipPath = Join-Path $root "build\ClaudeUsageMonitor-$version-$buildArch.zip"
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-    Compress-Archive -Path $dllPath -DestinationPath $zipPath
+    Compress-Archive -Path $dllPath, $hookExePath -DestinationPath $zipPath
     Write-Host "已打包 -> $zipPath" -ForegroundColor Green
     $zipPaths += $zipPath
 }
@@ -358,11 +429,16 @@ if ($Install) {
     Write-Host "已安装到 $target" -ForegroundColor Green
     Write-Host "请重启 TrafficMonitor 后在「选项 -> 插件管理」中启用。" -ForegroundColor Yellow
 
-    if ($SetupHooks) {
-        # PS1 装到 DLL 同目录，让 hooks 自包含；升级重跑会顺手覆盖到最新版
-        $ps1Dest = Join-Path $Install 'claude-hook-status.ps1'
-        Copy-Item (Join-Path $root 'tools\claude-hook-status.ps1') $ps1Dest -Force
-        Install-ClaudeHooks -ScriptPath $ps1Dest
+    if ($SetupHooks -or $SetupAgy) {
+        # hook 命令装到 DLL 同目录，让 hooks / agy statusLine 自包含；升级重跑会顺手覆盖到最新版
+        $hookExeDest = Join-Path $Install 'claude-hook-status.exe'
+        Copy-Item $hookExePath $hookExeDest -Force
+        if ($SetupHooks) {
+            Install-ClaudeHooks -ExePath $hookExeDest
+        }
+        if ($SetupAgy) {
+            Install-AgyStatusLine -ExePath $hookExeDest -Force:$ForceAgyStatusLine
+        }
     }
 
     if ($SetupWatchdog) {

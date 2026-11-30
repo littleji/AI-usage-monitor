@@ -23,6 +23,8 @@
 
 #include <cstdio>
 #include <ctime>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -180,6 +182,8 @@ void AppendJsonString(std::string& out, const std::string& value)
 struct Record
 {
     std::string session_id;
+    std::string source;
+    std::string model;
     std::string status;
     long long updated_at{ 0 };
     std::string cwd;
@@ -188,11 +192,41 @@ struct Record
     bool watchdog_flip{ false };
 };
 
+/** 原子写入一段 UTF-8 文本到目标路径（先写临时文件再整体替换） */
+bool WriteTextAtomic(const std::wstring& path, const std::string& content)
+{
+    const std::wstring temp_path = path + L"." + std::to_wstring(::GetCurrentProcessId()) + L".tmp";
+    HANDLE file = ::CreateFileW(temp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD written = 0;
+    const bool ok = ::WriteFile(file, content.data(), static_cast<DWORD>(content.size()), &written, nullptr) &&
+                    written == content.size();
+    ::CloseHandle(file);
+    if (!ok || !::MoveFileExW(temp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+    {
+        ::DeleteFileW(temp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
 /** 先写临时文件再整体替换：插件扫描时不会读到写了一半的 JSON。 */
 bool WriteRecord(const std::wstring& path, const Record& r)
 {
     std::string json = "{\"session_id\":";
     AppendJsonString(json, r.session_id);
+    if (!r.source.empty())
+    {
+        json += ",\"source\":";
+        AppendJsonString(json, r.source);
+    }
+    if (!r.model.empty())
+    {
+        json += ",\"model\":";
+        AppendJsonString(json, r.model);
+    }
     json += ",\"status\":";
     AppendJsonString(json, r.status);
     json += ",\"updated_at\":" + std::to_string(r.updated_at);
@@ -205,21 +239,7 @@ bool WriteRecord(const std::wstring& path, const Record& r)
         json += ",\"watchdog_flip\":true";
     json += "}";
 
-    const std::wstring temp_path = path + L"." + std::to_wstring(::GetCurrentProcessId()) + L".tmp";
-    HANDLE file = ::CreateFileW(temp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
-        return false;
-    DWORD written = 0;
-    const bool ok = ::WriteFile(file, json.data(), static_cast<DWORD>(json.size()), &written, nullptr) &&
-                    written == json.size();
-    ::CloseHandle(file);
-    if (!ok || !::MoveFileExW(temp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
-    {
-        ::DeleteFileW(temp_path.c_str());
-        return false;
-    }
-    return true;
+    return WriteTextAtomic(path, json);
 }
 
 bool IsProcessAlive(unsigned long pid)
@@ -305,6 +325,8 @@ bool ParseRecord(const std::string& text, Record& r)
     if (!mjson::Parse(text, root) || root.type != mjson::Value::T_OBJECT)
         return false;
     root.GetString("session_id", r.session_id);
+    root.GetString("source", r.source);
+    root.GetString("model", r.model);
     root.GetString("status", r.status);
     root.GetString("cwd", r.cwd);
     root.GetString("error_type", r.error_type);
@@ -363,6 +385,368 @@ std::string NewGuidString()
     return buffer;
 }
 
+void EnsureDirectoryTree(const std::wstring& dir)
+{
+    if (dir.empty())
+        return;
+    for (size_t i = 0; i < dir.size(); ++i)
+    {
+        if (dir[i] == L'\\' || dir[i] == L'/')
+        {
+            if (i > 0 && dir[i - 1] != L':')
+                ::CreateDirectoryW(dir.substr(0, i).c_str(), nullptr);
+        }
+    }
+    ::CreateDirectoryW(dir.c_str(), nullptr);
+}
+
+std::wstring GetAgyConfigDir()
+{
+    std::wstring dir = GetEnvVar(L"AGY_CONFIG_DIR");
+    if (dir.empty())
+    {
+        const std::wstring home = GetEnvVar(L"USERPROFILE");
+        if (home.empty())
+            return std::wstring();
+        dir = home + L"\\.gemini\\antigravity-cli";
+    }
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/'))
+        dir.pop_back();
+    return dir;
+}
+
+std::wstring SanitizeId(const std::string& raw_id)
+{
+    std::wstring safe_id = Utf8ToWide(raw_id);
+    for (wchar_t& c : safe_id)
+    {
+        const bool ok = (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') ||
+                        (c >= L'0' && c <= L'9') || c == L'-';
+        if (!ok)
+            c = L'_';
+    }
+    return safe_id;
+}
+
+std::string FormatJsonNumber(double value)
+{
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << std::setprecision(10) << value;
+    return oss.str();
+}
+
+/**
+ * 把 agy statusLine 负载中的 quota / plan_tier / model / cost 脱敏后原子写入
+ * <agy_dir>\quota-snapshot.json（故意不写入 email、transcript_path 等隐私字段）。
+ */
+void WriteAgyQuotaSnapshot(const std::wstring& agy_dir, const mjson::Value& payload,
+                           const std::string& model_name, long long now)
+{
+    const mjson::Value* quota = payload.FindObject("quota");
+    if (quota == nullptr || quota->object.empty())
+        return;
+
+    std::string json = "{\"updated_at\":" + std::to_string(now);
+
+    std::string str_val;
+    if (payload.GetString("plan_tier", str_val) && !str_val.empty())
+    {
+        json += ",\"plan_tier\":";
+        AppendJsonString(json, str_val);
+    }
+    if (!model_name.empty())
+    {
+        json += ",\"model\":";
+        AppendJsonString(json, model_name);
+    }
+    if (payload.GetString("version", str_val) && !str_val.empty())
+    {
+        json += ",\"version\":";
+        AppendJsonString(json, str_val);
+    }
+    if (const mjson::Value* cost = payload.FindObject("cost"))
+    {
+        double total_usd = 0.0;
+        if (cost->GetNumber("total_usd", total_usd))
+            json += ",\"cost_usd\":" + FormatJsonNumber(total_usd);
+    }
+
+    json += ",\"quota\":{";
+    bool first_bucket = true;
+    for (const auto& kv : quota->object)
+    {
+        if (kv.second.type != mjson::Value::T_OBJECT)
+            continue;
+        if (!first_bucket)
+            json += ',';
+        first_bucket = false;
+
+        AppendJsonString(json, kv.first);
+        json += ":{";
+        bool first_field = true;
+        auto add_comma = [&]() {
+            if (!first_field)
+                json += ',';
+            first_field = false;
+        };
+
+        const mjson::Value& node = kv.second;
+        double num = 0.0;
+        if (node.GetNumber("remaining_fraction", num))
+        {
+            add_comma();
+            json += "\"remaining_fraction\":" + FormatJsonNumber(num);
+        }
+        if (node.GetNumber("remaining_amount", num))
+        {
+            add_comma();
+            json += "\"remaining_amount\":" + FormatJsonNumber(num);
+        }
+        std::string reset_time;
+        if (node.GetString("reset_time", reset_time) && !reset_time.empty())
+        {
+            add_comma();
+            json += "\"reset_time\":";
+            AppendJsonString(json, reset_time);
+        }
+        if (node.GetNumber("reset_in_seconds", num))
+        {
+            add_comma();
+            json += "\"reset_in_seconds\":" + std::to_string(static_cast<long long>(num));
+        }
+        bool disabled = false;
+        if (node.GetBool("disabled", disabled) && disabled)
+        {
+            add_comma();
+            json += "\"disabled\":true";
+        }
+        json += '}';
+    }
+    json += "}}";
+
+    if (first_bucket)
+        return;   // quota 下没有任何对象条目，不覆盖旧快照
+
+    const std::wstring snapshot_path = agy_dir + L"\\quota-snapshot.json";
+    const bool ok = WriteTextAtomic(snapshot_path, json);
+    DebugLog(std::string("agy quota snapshot ") + (ok ? "ok" : "FAILED"));
+}
+
+/**
+ * 处理 Google Antigravity CLI (agy) 官方 statusLine 回调：
+ *   claude-hook-status.exe AgyStatusLine
+ *
+ * 从 stdin 读入 statusLine JSON，一方面把 quota 落盘给插件额度监控使用，
+ * 另一方面把 agent_state / tool_confirmation_pending 写入 agy\status\<id>.json
+ * 驱动任务栏终端状态圆点。不向 stdout 输出内容，配合 stack_with_default=true
+ * 保持 agy 默认状态栏不变。
+ */
+int HandleAgyStatusLine()
+{
+    const std::wstring agy_dir = GetAgyConfigDir();
+    if (agy_dir.empty())
+        return 0;
+    EnsureDirectoryTree(agy_dir);
+    if (GetEnvVar(L"CLAUDE_HOOK_STATUS_DEBUG") == L"1")
+        g_debug_log_path = agy_dir + L"\\hook-debug.log";
+
+    const std::string stdin_text = ReadStdin();
+    mjson::Value payload;
+    const bool parsed = !stdin_text.empty() && mjson::Parse(stdin_text, payload) &&
+                        payload.type == mjson::Value::T_OBJECT;
+    DebugLog("agy_statusline stdin_len=" + std::to_string(stdin_text.size()) +
+             " parsed=" + (parsed ? "1" : "0"));
+    if (!parsed)
+        return 0;
+
+    const long long now = static_cast<long long>(::_time64(nullptr));
+
+    std::string model_name;
+    if (const mjson::Value* model_obj = payload.FindObject("model"))
+    {
+        if (!model_obj->GetString("display_name", model_name) || model_name.empty())
+            model_obj->GetString("id", model_name);
+    }
+
+    // 1. 写入额度快照（仅当 payload 包含非空 quota 时更新）
+    WriteAgyQuotaSnapshot(agy_dir, payload, model_name, now);
+
+    // 2. 写入 agy 终端状态文件
+    const std::wstring status_dir = agy_dir + L"\\status";
+    EnsureDirectoryTree(status_dir);
+    CleanupStaleThinking(status_dir, now);
+
+    bool background = false;
+    const unsigned long owner_pid = GetOwnerProcessId(background);
+
+    Record record;
+    record.source = "agy";
+    record.model = model_name;
+    if (!payload.GetString("conversation_id", record.session_id) || record.session_id.empty())
+        payload.GetString("session_id", record.session_id);
+
+    const std::wstring pid_placeholder_file =
+        status_dir + L"\\agy-pid-" + std::to_wstring(owner_pid) + L".json";
+    if (record.session_id.empty())
+    {
+        // 会话尚未发第一条消息前 conversation_id 为空，用固定 pid 键避免每次刷新产生新文件
+        record.session_id = "agy-pid-" + std::to_string(owner_pid);
+    }
+    else
+    {
+        // 已有真实 conversation_id，清掉之前可能的占位文件
+        ::DeleteFileW(pid_placeholder_file.c_str());
+    }
+
+    if (const mjson::Value* ws = payload.FindObject("workspace"))
+        ws->GetString("current_dir", record.cwd);
+    if (record.cwd.empty())
+        payload.GetString("cwd", record.cwd);
+
+    const std::wstring file = status_dir + L"\\" + SanitizeId(record.session_id) + L".json";
+    std::string existing_text;
+    Record existing;
+    const bool has_existing = ReadWholeFile(file, existing_text) && ParseRecord(existing_text, existing);
+
+    bool confirm_pending = false;
+    payload.GetBool("tool_confirmation_pending", confirm_pending);
+    std::string agent_state;
+    payload.GetString("agent_state", agent_state);
+
+    if (confirm_pending)
+    {
+        record.status = "waiting";
+    }
+    else if (agent_state == "error")
+    {
+        record.status = "error";
+    }
+    else if (agent_state == "working" || agent_state == "tool_use" ||
+             agent_state == "thinking" || agent_state == "reviewing")
+    {
+        record.status = "thinking";
+    }
+    else if (agent_state == "idle")
+    {
+        // 从 working/waiting 转回 idle 视为本轮已完成（绿点）；刚启动还没跑过则保持 idle（灰点）
+        if (has_existing && (existing.status == "thinking" || existing.status == "waiting" ||
+                             existing.status == "done"))
+        {
+            record.status = "done";
+        }
+        else
+        {
+            record.status = "idle";
+        }
+    }
+    else
+    {
+        record.status = "idle";
+    }
+
+    record.pid = (has_existing && existing.pid > 0) ? existing.pid : owner_pid;
+    record.updated_at = now;
+
+    const bool written = WriteRecord(file, record);
+    DebugLog("agy status wrote=" + std::string(written ? "1" : "0") +
+             " status=" + record.status + " pid=" + std::to_string(record.pid));
+    return 0;
+}
+
+/**
+ * 处理 Google Antigravity hooks.json 回调（可选，兼容 CLI / App / IDE）：
+ *   claude-hook-status.exe AgyHook <SessionStart|PreInvocation|PostInvocation|PreToolUse|PostToolUse|Stop>
+ */
+int HandleAgyHook(const std::wstring& hook_event)
+{
+    const std::wstring agy_dir = GetAgyConfigDir();
+    if (agy_dir.empty())
+        return 0;
+    const std::wstring status_dir = agy_dir + L"\\status";
+    EnsureDirectoryTree(status_dir);
+    if (GetEnvVar(L"CLAUDE_HOOK_STATUS_DEBUG") == L"1")
+        g_debug_log_path = agy_dir + L"\\hook-debug.log";
+
+    const std::string stdin_text = ReadStdin();
+    mjson::Value payload;
+    const bool parsed = !stdin_text.empty() && mjson::Parse(stdin_text, payload) &&
+                        payload.type == mjson::Value::T_OBJECT;
+
+    const long long now = static_cast<long long>(::_time64(nullptr));
+    CleanupStaleThinking(status_dir, now);
+
+    Record record;
+    record.source = "agy";
+    if (parsed)
+    {
+        payload.GetString("conversationId", record.session_id);
+        payload.GetString("modelName", record.model);
+        payload.GetString("error", record.error_type);
+        const mjson::Value* ws = payload.Find("workspacePaths");
+        if (ws != nullptr && ws->type == mjson::Value::T_ARRAY && !ws->array.empty() &&
+            ws->array.front().type == mjson::Value::T_STRING)
+        {
+            record.cwd = ws->array.front().string;
+        }
+    }
+    if (record.session_id.empty())
+        record.session_id = NewGuidString();
+
+    if (hook_event == L"SessionStart")
+    {
+        record.status = "idle";
+    }
+    else if (hook_event == L"PreInvocation" || hook_event == L"PostInvocation" ||
+             hook_event == L"PreToolUse" || hook_event == L"PostToolUse")
+    {
+        record.status = "thinking";
+    }
+    else if (hook_event == L"Stop")
+    {
+        std::string reason;
+        if (parsed)
+            payload.GetString("terminationReason", reason);
+        if (reason == "error" || !record.error_type.empty())
+        {
+            record.status = "error";
+            if (record.error_type.empty())
+                record.error_type = reason;
+        }
+        else
+        {
+            record.status = "done";
+        }
+    }
+    else
+    {
+        return 0;
+    }
+
+    bool background = false;
+    const unsigned long owner_pid = GetOwnerProcessId(background);
+    const std::wstring file = status_dir + L"\\" + SanitizeId(record.session_id) + L".json";
+    std::string existing_text;
+    Record existing;
+    if (ReadWholeFile(file, existing_text) && ParseRecord(existing_text, existing) && existing.pid > 0)
+        record.pid = existing.pid;
+    if (record.pid == 0)
+        record.pid = owner_pid;
+    record.updated_at = now;
+
+    WriteRecord(file, record);
+
+    // Antigravity hooks 期望在 stdout 收到合法 JSON（空对象即放行不拦截）
+    HANDLE out = ::GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out != nullptr && out != INVALID_HANDLE_VALUE)
+    {
+        const char kEmptyJson[] = "{}\n";
+        DWORD written = 0;
+        ::WriteFile(out, kEmptyJson, sizeof(kEmptyJson) - 1, &written, nullptr);
+    }
+    return 0;
+}
+
 }   // namespace
 
 int wmain(int argc, wchar_t** argv)
@@ -371,6 +755,11 @@ int wmain(int argc, wchar_t** argv)
         return 0;
     const std::wstring event = argv[1];
     g_event_utf8 = WideToUtf8(event);
+
+    if (::_wcsicmp(event.c_str(), L"AgyStatusLine") == 0)
+        return HandleAgyStatusLine();
+    if (::_wcsicmp(event.c_str(), L"AgyHook") == 0 && argc >= 3)
+        return HandleAgyHook(argv[2]);
 
     std::wstring config_dir = GetEnvVar(L"CLAUDE_CONFIG_DIR");
     if (config_dir.empty())

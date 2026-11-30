@@ -243,7 +243,7 @@ ini config:
 
 ```ini
 [provider]
-mode=minimax              ; auto | official | minimax
+mode=minimax              ; auto | official | minimax | agy
 
 [minimax]
 host=api.minimaxi.com     ; blank → derive from ANTHROPIC_BASE_URL, fall back to www.
@@ -253,6 +253,31 @@ token=                    ; Bearer token; blank → fall back to ANTHROPIC_AUTH_
 After switching, the plugin re-reads the ini and triggers a refresh immediately —
 no need to restart TrafficMonitor. The active provider is shown on the first line
 of the tooltip (`Provider: minimax third-party`).
+
+### Google local Antigravity CLI (`agy`) support
+
+Uses the official `agy` `statusLine` JSON pipe (no undocumented local RPC probing, no credential reading, zero extra HTTP requests):
+
+- **Dedicated taskbar items**: Enable **Google agy 5h Usage** and **Google agy 7d Usage** in TrafficMonitor's Display Settings to show `agy` quotas side-by-side with Claude/minimax (or switch the existing 5h/7d slots via the right-click menu to `Google agy`).
+- **Full quota bucket tooltip**: Lists plan tier, active model, every reported quota bucket (`gemini-5h`, `gemini-weekly`, `claude-5h`, etc.), remaining AI credits, and estimated session cost. Even after `agy` exits, the last snapshot continues counting down locally.
+- **Unified terminal status dots**: Active `agy` terminals appear alongside Claude Code dots (`thinking` / `waiting` on tool confirmation / `done` / `error`), tagged `[agy]` with model name in the tooltip, and auto-cleaned via PID when closed.
+
+One-command install & configuration (`%USERPROFILE%\.gemini\antigravity-cli\settings.json`):
+
+```powershell
+.\build.ps1 -Install 'D:\tools\TrafficMonitor\plugins' -SetupHooks -SetupAgy
+```
+
+> If you already have a custom `statusLine.command`, `-SetupAgy` skips overwriting it unless `-ForceAgyStatusLine` is passed.
+
+Test the local snapshot from CLI via `.\build\x64-Release\Probe.exe --agy`, or customize bucket selection under `[agy]` in `ClaudeUsage.ini`:
+
+```ini
+[agy]
+snapshot_path=            ; default: %USERPROFILE%\.gemini\antigravity-cli\quota-snapshot.json
+five_hour_bucket=         ; blank = auto-pick (active model family > gemini > highest utilization)
+seven_day_bucket=         ; blank = auto-pick
+```
 
 Curious why each of those seven events is needed, or why the dots are hand-drawn with GDI
 instead of emoji? See **[docs/internals.md](docs/internals.md)**.

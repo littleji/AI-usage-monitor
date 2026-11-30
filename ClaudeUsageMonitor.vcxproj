@@ -99,6 +99,7 @@
     <ClCompile Include="src\ClaudeUsagePlugin.cpp" />
     <ClCompile Include="src\UsageService.cpp" />
     <ClCompile Include="src\UsageApi.cpp" />
+    <ClCompile Include="src\AgyUsage.cpp" />
     <ClCompile Include="src\DisplayConfig.cpp" />
     <ClCompile Include="src\TerminalStatus.cpp" />
     <ClCompile Include="src\TimeUtil.cpp" />
@@ -110,6 +111,7 @@
     <ClInclude Include="src\ClaudeUsagePlugin.h" />
     <ClInclude Include="src\UsageService.h" />
     <ClInclude Include="src\UsageApi.h" />
+    <ClInclude Include="src\AgyUsage.h" />
     <ClInclude Include="src\DisplayConfig.h" />
     <ClInclude Include="src\TerminalStatus.h" />
     <ClInclude Include="src\TimeUtil.h" />

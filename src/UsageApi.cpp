@@ -1,5 +1,6 @@
 #include "UsageApi.h"
 
+#include "AgyUsage.h"
 #include "Json.h"
 #include "TimeUtil.h"
 
@@ -825,6 +826,16 @@ Result Fetch(const ProviderConfig& cfg)
     {
         result.status = Status::Ok;
         return result;
+    }
+
+    // mode=agy：直接读取本地 Google Antigravity CLI (agy) 额度快照，无需联网。
+    if (cfg.mode == ProviderMode::Agy)
+    {
+        agy::Config agy_cfg;
+        agy_cfg.snapshot_path = cfg.agy_snapshot_path;
+        agy_cfg.five_hour_bucket = cfg.agy_five_hour_bucket;
+        agy_cfg.seven_day_bucket = cfg.agy_seven_day_bucket;
+        return agy::ToUsageResult(agy::LoadSnapshot(agy_cfg));
     }
 
     // mode=official：强制走 OAuth，不管 BASE_URL 指向哪里（用户切回官方时用）。

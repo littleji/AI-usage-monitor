@@ -152,20 +152,35 @@ std::wstring GetStatusDir()
     return dir + L"\\status";
 }
 
-std::vector<Entry> Scan(time_t now, int stale_seconds)
+std::wstring GetAgyStatusDir()
 {
-    std::vector<Entry> result;
-    std::vector<std::wstring> paths;   // 与 result 一一对应，去重阶段要删被顶掉的文件
-
-    const std::wstring dir = GetStatusDir();
+    std::wstring dir = GetEnvVar(L"AGY_CONFIG_DIR");
     if (dir.empty())
-        return result;
+    {
+        std::wstring home = GetEnvVar(L"USERPROFILE");
+        if (home.empty())
+            return std::wstring();
+        dir = home + L"\\.gemini\\antigravity-cli";
+    }
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/'))
+        dir.pop_back();
+    return dir + L"\\status";
+}
+
+namespace {
+
+void ScanDirectory(const std::wstring& dir, const wchar_t* default_source,
+                   time_t now, int stale_seconds,
+                   std::vector<Entry>& result, std::vector<std::wstring>& paths)
+{
+    if (dir.empty())
+        return;
 
     const std::wstring pattern = dir + L"\\*.json";
     WIN32_FIND_DATAW find_data{};
     HANDLE handle = ::FindFirstFileW(pattern.c_str(), &find_data);
     if (handle == INVALID_HANDLE_VALUE)
-        return result;   // 目录不存在或没有状态文件——都是正常情况（没开终端，或用户没配 hooks）
+        return;   // 目录不存在或没有状态文件——都是正常情况（没开终端，或用户没配 hooks）
 
     do
     {
@@ -219,6 +234,15 @@ std::vector<Entry> Scan(time_t now, int stale_seconds)
                                 ? Utf8ToWide(session_id_utf8)
                                 : StemOf(find_data.cFileName);
 
+        std::string source_utf8;
+        entry.source = (root.GetString("source", source_utf8) && !source_utf8.empty())
+                            ? Utf8ToWide(source_utf8)
+                            : std::wstring(default_source);
+
+        std::string model_utf8;
+        if (root.GetString("model", model_utf8))
+            entry.model = Utf8ToWide(model_utf8);
+
         std::string cwd_utf8;
         if (root.GetString("cwd", cwd_utf8))
             entry.cwd = Utf8ToWide(cwd_utf8);
@@ -232,6 +256,20 @@ std::vector<Entry> Scan(time_t now, int stale_seconds)
     } while (::FindNextFileW(handle, &find_data));
 
     ::FindClose(handle);
+}
+
+}   // namespace
+
+std::vector<Entry> Scan(time_t now, int stale_seconds)
+{
+    std::vector<Entry> result;
+    std::vector<std::wstring> paths;   // 与 result 一一对应，去重阶段要删被顶掉的文件
+
+    const std::wstring claude_dir = GetStatusDir();
+    const std::wstring agy_dir = GetAgyStatusDir();
+    ScanDirectory(claude_dir, L"claude", now, stale_seconds, result, paths);
+    if (!agy_dir.empty() && ::_wcsicmp(agy_dir.c_str(), claude_dir.c_str()) != 0)
+        ScanDirectory(agy_dir, L"agy", now, stale_seconds, result, paths);
 
     // 按 pid 去重：同一个进程（同一个终端）可能因为内部子调用（子代理、后台
     // 辅助模型调用等）产生多个 session_id 各自的状态文件，它们共享同一个
@@ -274,9 +312,13 @@ std::vector<Entry> Scan(time_t now, int stale_seconds)
             deduped.push_back(std::move(result[i]));
     }
 
-    // 按 session_id 排序，保证图标顺序稳定：状态变化时图标位置不会跳来跳去
+    // 按 source + session_id 排序，保证图标顺序稳定：状态变化时图标位置不会跳来跳去
     std::sort(deduped.begin(), deduped.end(),
-              [](const Entry& a, const Entry& b) { return a.session_id < b.session_id; });
+              [](const Entry& a, const Entry& b) {
+                  if (a.source != b.source)
+                      return a.source < b.source;
+                  return a.session_id < b.session_id;
+              });
     return deduped;
 }
 

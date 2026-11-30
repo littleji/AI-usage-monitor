@@ -25,6 +25,7 @@ const wchar_t* ProviderModeLabel(usage::ProviderMode m, bool zh)
     {
     case usage::ProviderMode::Official: return zh ? L"Anthropic 官方" : L"Anthropic official";
     case usage::ProviderMode::Minimax:  return zh ? L"minimax 三方" : L"minimax third-party";
+    case usage::ProviderMode::Agy:      return zh ? L"Google agy（本地快照）" : L"Google agy (local snapshot)";
     case usage::ProviderMode::Auto:     return zh ? L"自动（看 ANTHROPIC_BASE_URL）" : L"Auto (per ANTHROPIC_BASE_URL)";
     }
     return L"";
@@ -145,22 +146,41 @@ bool PluginUseChinese()
 
 const wchar_t* CUsageItem::GetItemName() const
 {
-    if (m_kind == K_FIVE_HOUR)
-        return Pick(L"Claude 5小时用量", L"Claude 5h Usage");
-    return Pick(L"Claude 7天用量", L"Claude 7d Usage");
+    switch (m_kind)
+    {
+    case K_FIVE_HOUR:     return Pick(L"Claude 5小时用量", L"Claude 5h Usage");
+    case K_SEVEN_DAY:     return Pick(L"Claude 7天用量", L"Claude 7d Usage");
+    case K_AGY_FIVE_HOUR: return Pick(L"Google agy 5小时用量", L"Google agy 5h Usage");
+    case K_AGY_SEVEN_DAY: return Pick(L"Google agy 7天用量", L"Google agy 7d Usage");
+    }
+    return L"";
 }
 
 const wchar_t* CUsageItem::GetItemId() const
 {
     // 唯一 ID，只能包含字母和数字。刻意与其他 Claude 插件区分开，
     // 这样本插件可以和已安装的插件共存。
-    return m_kind == K_FIVE_HOUR ? L"ClaudeUsageOAuth5h" : L"ClaudeUsageOAuth7d";
+    switch (m_kind)
+    {
+    case K_FIVE_HOUR:     return L"ClaudeUsageOAuth5h";
+    case K_SEVEN_DAY:     return L"ClaudeUsageOAuth7d";
+    case K_AGY_FIVE_HOUR: return L"AgyUsage5h";
+    case K_AGY_SEVEN_DAY: return L"AgyUsage7d";
+    }
+    return L"";
 }
 
 const usage::ItemDisplay& CUsageItem::Layout() const
 {
     const usage::DisplayConfig& cfg = m_owner.Display();
-    return m_kind == K_FIVE_HOUR ? cfg.five_hour : cfg.seven_day;
+    switch (m_kind)
+    {
+    case K_FIVE_HOUR:     return cfg.five_hour;
+    case K_SEVEN_DAY:     return cfg.seven_day;
+    case K_AGY_FIVE_HOUR: return cfg.agy_five_hour;
+    case K_AGY_SEVEN_DAY: return cfg.agy_seven_day;
+    }
+    return cfg.five_hour;
 }
 
 const wchar_t* CUsageItem::GetItemLableText() const
@@ -188,12 +208,15 @@ bool CUsageItem::IsCustomDraw() const
 std::wstring CUsageItem::BuildValueSampleText() const
 {
     // 三方模型场景下显示的是「三方」两字，要比「100% (23h59m)」短很多——
-    // 按真实情况来估值，避免给窗口布局腾太多宽度。
-    const usage::Snapshot snap = usage::Service::Instance().GetSnapshot();
-    if (snap.last_status == usage::Status::ThirdParty)
+    // 按真实情况来估值，避免给窗口布局腾太多宽度。独立 agy 显示项不走 Claude 的 ThirdParty。
+    if (!IsAgyKind())
     {
-        const std::wstring& label = Layout().label;
-        return label.empty() ? std::wstring(L"三方") : label + L" 三方";
+        const usage::Snapshot snap = usage::Service::Instance().GetSnapshot();
+        if (snap.last_status == usage::Status::ThirdParty)
+        {
+            const std::wstring& label = Layout().label;
+            return label.empty() ? std::wstring(L"三方") : label + L" 三方";
+        }
     }
     // 最坏情况：三位数百分比、最长的剩余时间串、最长的绝对时刻串
     return usage::ApplyFormat(Layout().format, 100.0, L"23h59m", L"88-88 88:88");
@@ -304,7 +327,10 @@ int CUsageItem::OnMouseEvent(MouseEventType type, int /*x*/, int /*y*/,
 {
     if (type == MT_DBCLICKED)
     {
-        usage::Service::Instance().RequestRefresh();
+        if (IsAgyKind())
+            m_owner.ForceReloadAgy();
+        else
+            usage::Service::Instance().RequestRefresh();
         return 1;
     }
     return 0;   // 其余事件交回主程序（右键仍然弹出主程序菜单）
@@ -325,6 +351,41 @@ float CUsageItem::GetResourceUsageGraphValue() const
 const usage::Period* CUsageItem::PickPeriod(const usage::Data& data) const
 {
     return m_kind == K_FIVE_HOUR ? &data.five_hour : &data.seven_day;
+}
+
+const usage::Period* CUsageItem::PickAgyPeriod(const agy::Snapshot& snapshot) const
+{
+    return m_kind == K_AGY_FIVE_HOUR ? &snapshot.five_hour : &snapshot.seven_day;
+}
+
+void CUsageItem::UpdateFromAgy(const agy::Snapshot& snapshot, time_t now)
+{
+    const usage::ItemDisplay& layout = Layout();
+
+    if (!snapshot.has_data)
+    {
+        m_value_text = L"--";
+        m_percent = -1.0;
+    }
+    else
+    {
+        const usage::Period* period = PickAgyPeriod(snapshot);
+        if (!period->present)
+        {
+            m_value_text = L"N/A";
+            m_percent = -1.0;
+        }
+        else
+        {
+            m_percent = period->utilization;
+            m_value_text = usage::ApplyFormat(
+                layout.format, period->utilization,
+                timeutil::FormatTimeToReset(period->resets_at, now),
+                timeutil::FormatResetAt(period->resets_at, now));
+        }
+    }
+
+    m_full_text = layout.label.empty() ? m_value_text : layout.label + L" " + m_value_text;
 }
 
 void CUsageItem::Update(const usage::Snapshot& snapshot, time_t now)
@@ -373,7 +434,7 @@ void CUsageItem::Update(const usage::Snapshot& snapshot, time_t now)
 
 const wchar_t* CTerminalStatusItem::GetItemName() const
 {
-    return Pick(L"Claude 终端状态", L"Claude Terminal Status");
+    return Pick(L"AI 终端状态 (Claude/agy)", L"AI Terminal Status (Claude/agy)");
 }
 
 const wchar_t* CTerminalStatusItem::GetItemId() const
@@ -534,12 +595,12 @@ void CTerminalStatusItem::Update(time_t now)
 
 std::wstring CTerminalStatusItem::BuildTooltipSection(bool zh) const
 {
-    std::wstring text = zh ? L"Claude 终端：\n" : L"Claude terminals:\n";
+    std::wstring text = zh ? L"AI 终端：\n" : L"AI terminals:\n";
 
     if (m_entries.empty())
     {
-        text += zh ? L"  终端无AI应用（没有检测到运行中的终端，或还没配置 hooks）\n"
-                   : L"  No AI running (no terminals detected, or hooks aren't set up)\n";
+        text += zh ? L"  终端无AI应用（没有检测到运行中的终端，或还没配置 hooks / agy statusLine）\n"
+                   : L"  No AI running (no terminals detected, or hooks / agy statusLine aren't set up)\n";
         return text;
     }
 
@@ -548,12 +609,19 @@ std::wstring CTerminalStatusItem::BuildTooltipSection(bool zh) const
         text += L"  ";
         text += terminals::StateEmoji(entry.state);
         text += L" ";
+        if (entry.source == L"agy")
+            text += L"[agy] ";
         text += terminals::StateLabel(entry.state, zh);
 
         // 会话 id 通常是较长的 UUID，只取前 8 位便于辨认同一个终端
         std::wstring short_id = entry.session_id.substr(0, 8);
         text += zh ? L"（会话 " : L" (session ";
         text += short_id;
+        if (!entry.model.empty())
+        {
+            text += zh ? L"，模型 " : L", model ";
+            text += entry.model;
+        }
         if (!entry.error_type.empty())
         {
             text += zh ? L"，错误类型 " : L", error type ";
@@ -595,9 +663,35 @@ IPluginItem* CClaudeUsagePlugin::GetItem(int index)
         return &m_item_five_hour;
     case 2:
         return &m_item_seven_day;
+    case 3:
+        return &m_item_agy_five_hour;
+    case 4:
+        return &m_item_agy_seven_day;
     default:
         return nullptr;
     }
+}
+
+void CClaudeUsagePlugin::RefreshAgySnapshot()
+{
+    const usage::ProviderConfig pcfg = usage::Service::Instance().GetProviderConfig();
+    agy::Config acfg;
+    acfg.snapshot_path = pcfg.agy_snapshot_path;
+    acfg.five_hour_bucket = pcfg.agy_five_hour_bucket;
+    acfg.seven_day_bucket = pcfg.agy_seven_day_bucket;
+
+    unsigned long long stamp = 0;
+    const bool exists = agy::TryGetSnapshotFileStamp(acfg, stamp);
+    const bool changed = !m_agy_loaded || m_agy_force_reload ||
+                         (exists != m_agy_snapshot.file_found) ||
+                         (exists && stamp != m_agy_file_stamp);
+    if (!changed)
+        return;
+
+    m_agy_force_reload = false;
+    m_agy_loaded = true;
+    m_agy_file_stamp = stamp;
+    m_agy_snapshot = agy::LoadSnapshot(acfg);
 }
 
 void CClaudeUsagePlugin::DataRequired()
@@ -609,11 +703,14 @@ void CClaudeUsagePlugin::DataRequired()
     const usage::Snapshot snapshot = usage::Service::Instance().GetSnapshot();
     const time_t now = ::time(nullptr);
 
-    // 终端状态文件是本地磁盘上的几个小文件，扫描一次是微秒级操作，
-    // 不像用量接口那样有网络延迟，所以可以放心地直接在这里做，不需要额外线程。
+    // 终端状态文件和 agy 额度快照都是本地磁盘上的小文件（微秒级），
+    // 直接按文件签名变化刷新，无需额外网络线程。
+    RefreshAgySnapshot();
     m_item_terminals.Update(now);
     m_item_five_hour.Update(snapshot, now);
     m_item_seven_day.Update(snapshot, now);
+    m_item_agy_five_hour.UpdateFromAgy(m_agy_snapshot, now);
+    m_item_agy_seven_day.UpdateFromAgy(m_agy_snapshot, now);
     BuildTooltip(snapshot, now);
 }
 
@@ -622,7 +719,7 @@ void CClaudeUsagePlugin::BuildTooltip(const usage::Snapshot& snapshot, time_t no
     const bool zh = PluginUseChinese();
     std::wstring text = m_item_terminals.BuildTooltipSection(zh) + L"\n";
 
-    // 顶部一行：当前 provider 模式，方便确认走的是官方还是三方
+    // 顶部一行：当前 provider 模式，方便确认走的是官方、三方还是 agy
     const usage::ProviderMode mode = usage::Service::Instance().GetProviderConfig().mode;
     text += zh ? L"当前 provider：" : L"Provider: ";
     text += std::wstring(ProviderModeLabel(mode, zh));
@@ -646,52 +743,136 @@ void CClaudeUsagePlugin::BuildTooltip(const usage::Snapshot& snapshot, time_t no
         text += L"\n";
     };
 
-    if (snapshot.last_status == usage::Status::ThirdParty)
+    auto append_agy_section = [&](bool standalone_header)
     {
-        // 三方模型场景：把 ANTHROPIC_BASE_URL 显示给用户，便于确认走的是哪个网关
-        text += zh ? L"当前走的是三方模型（非 Anthropic 官方）"
-                   : L"Using a third-party model (not Anthropic official)";
-        text += L"\n";
-        text += zh ? L"端点：" : L"Endpoint: ";
-        text += snapshot.base_url.empty() ? (zh ? L"（未设置 ANTHROPIC_BASE_URL）" : L"(not set)")
-                                          : snapshot.base_url;
-        text += L"\n";
-        text += zh ? L"三方网关不代理 OAuth 用量接口，本插件无法读取额度。"
-                   : L"Third-party gateways don't proxy the OAuth usage endpoint; "
-                      L"this plugin can't read usage.";
-    }
-    else if (snapshot.has_data)
-    {
-        append_period(zh ? L"5 小时窗口：" : L"5-hour window: ", snapshot.data.five_hour);
-        append_period(zh ? L"7 天窗口：" : L"7-day window: ", snapshot.data.seven_day);
-        append_period(zh ? L"  Opus 7 天：" : L"  Opus 7d: ", snapshot.data.seven_day_opus);
-        append_period(zh ? L"  Sonnet 7 天：" : L"  Sonnet 7d: ", snapshot.data.seven_day_sonnet);
+        if (standalone_header)
+            text += zh ? L"\n\nGoogle agy 额度：\n" : L"\n\nGoogle agy quota:\n";
 
-        if (snapshot.data.extra.present && snapshot.data.extra.enabled)
+        if (!m_agy_snapshot.has_data)
         {
-            wchar_t buffer[128]{};
-            _snwprintf_s(buffer, _TRUNCATE, L"%s%.0f%% ($%.0f / $%.0f)\n",
-                         zh ? L"额外用量：" : L"Extra usage: ",
-                         snapshot.data.extra.utilization,
-                         snapshot.data.extra.used_credits,
-                         snapshot.data.extra.monthly_limit);
-            text += buffer;
+            text += m_agy_snapshot.error.empty()
+                        ? (zh ? L"尚未取得 agy 额度快照" : L"No agy quota snapshot yet")
+                        : m_agy_snapshot.error;
+            return;
         }
 
-        text += zh ? L"更新于 " : L"Updated ";
-        text += timeutil::FormatClock(snapshot.updated_at);
+        if (!m_agy_snapshot.plan_tier.empty() || !m_agy_snapshot.model.empty())
+        {
+            if (!m_agy_snapshot.plan_tier.empty())
+            {
+                text += zh ? L"订阅等级：" : L"Plan: ";
+                text += m_agy_snapshot.plan_tier;
+            }
+            if (!m_agy_snapshot.model.empty())
+            {
+                if (!m_agy_snapshot.plan_tier.empty())
+                    text += L" · ";
+                text += zh ? L"模型：" : L"Model: ";
+                text += m_agy_snapshot.model;
+            }
+            text += L"\n";
+        }
+
+        for (const agy::Bucket& b : m_agy_snapshot.buckets)
+        {
+            text += L"  ";
+            text += b.id;
+            text += L": ";
+            if (b.has_fraction)
+            {
+                text += FormatPercent(b.utilization);
+                if (b.resets_at != 0)
+                {
+                    text += zh ? L"，重置于 " : L", resets at ";
+                    text += timeutil::FormatResetAt(b.resets_at, now);
+                    text += L" (";
+                    text += timeutil::FormatTimeToReset(b.resets_at, now);
+                    text += L")";
+                }
+            }
+            if (b.has_amount)
+            {
+                if (b.has_fraction)
+                    text += L" · ";
+                wchar_t amt[64]{};
+                _snwprintf_s(amt, _TRUNCATE, zh ? L"剩余 %.0f" : L"%.0f left", b.remaining_amount);
+                text += amt;
+            }
+            if (b.disabled)
+                text += zh ? L"（已禁用）" : L" (disabled)";
+            text += L"\n";
+        }
+
+        if (m_agy_snapshot.has_cost && m_agy_snapshot.cost_usd > 0.0)
+        {
+            wchar_t cost_buf[64]{};
+            _snwprintf_s(cost_buf, _TRUNCATE, zh ? L"会话估算费用：$%.4f\n" : L"Estimated session cost: $%.4f\n",
+                         m_agy_snapshot.cost_usd);
+            text += cost_buf;
+        }
+
+        text += zh ? L"快照更新于 " : L"Snapshot updated ";
+        text += timeutil::FormatClock(m_agy_snapshot.updated_at);
+    };
+
+    if (mode == usage::ProviderMode::Agy)
+    {
+        append_agy_section(false);
     }
     else
     {
-        text += zh ? L"尚未取得 Claude 用量数据" : L"No Claude usage data yet";
-    }
+        if (snapshot.last_status == usage::Status::ThirdParty)
+        {
+            // 三方模型场景：把 ANTHROPIC_BASE_URL 显示给用户，便于确认走的是哪个网关
+            text += zh ? L"当前走的是三方模型（非 Anthropic 官方）"
+                       : L"Using a third-party model (not Anthropic official)";
+            text += L"\n";
+            text += zh ? L"端点：" : L"Endpoint: ";
+            text += snapshot.base_url.empty() ? (zh ? L"（未设置 ANTHROPIC_BASE_URL）" : L"(not set)")
+                                              : snapshot.base_url;
+            text += L"\n";
+            text += zh ? L"三方网关不代理 OAuth 用量接口，本插件无法读取额度。"
+                       : L"Third-party gateways don't proxy the OAuth usage endpoint; "
+                          L"this plugin can't read usage.";
+        }
+        else if (snapshot.has_data)
+        {
+            append_period(zh ? L"5 小时窗口：" : L"5-hour window: ", snapshot.data.five_hour);
+            append_period(zh ? L"7 天窗口：" : L"7-day window: ", snapshot.data.seven_day);
+            append_period(zh ? L"  Opus 7 天：" : L"  Opus 7d: ", snapshot.data.seven_day_opus);
+            append_period(zh ? L"  Sonnet 7 天：" : L"  Sonnet 7d: ", snapshot.data.seven_day_sonnet);
 
-    if (!snapshot.last_error.empty())
-    {
-        text += L"\n";
-        text += zh ? L"最近一次取数失败：" : L"Last fetch failed: ";
-        text += L"\n";
-        text += snapshot.last_error;
+            if (snapshot.data.extra.present && snapshot.data.extra.enabled)
+            {
+                wchar_t buffer[128]{};
+                _snwprintf_s(buffer, _TRUNCATE, L"%s%.0f%% ($%.0f / $%.0f)\n",
+                             zh ? L"额外用量：" : L"Extra usage: ",
+                             snapshot.data.extra.utilization,
+                             snapshot.data.extra.used_credits,
+                             snapshot.data.extra.monthly_limit);
+                text += buffer;
+            }
+
+            text += zh ? L"更新于 " : L"Updated ";
+            text += timeutil::FormatClock(snapshot.updated_at);
+        }
+        else
+        {
+            text += zh ? L"尚未取得 Claude 用量数据" : L"No Claude usage data yet";
+        }
+
+        if (!snapshot.last_error.empty())
+        {
+            text += L"\n";
+            text += zh ? L"最近一次取数失败：" : L"Last fetch failed: ";
+            text += L"\n";
+            text += snapshot.last_error;
+        }
+
+        // 只要本地存在 agy 快照文件或处于 agy 演示模式，也在提示里附上 agy 分节，
+        // 方便同时在任务栏挂着 Claude 和 agy 两个独立显示项的用户一眼看完。
+        if (m_agy_snapshot.file_found || m_agy_snapshot.has_data)
+            append_agy_section(true);
     }
 
     text += L"\n";
@@ -705,12 +886,12 @@ const wchar_t* CClaudeUsagePlugin::GetInfo(PluginInfoIndex index)
     switch (index)
     {
     case TMI_NAME:
-        return Pick(L"Claude 用量监控", L"Claude Usage Monitor");
+        return Pick(L"AI 用量监控", L"AI Usage Monitor");
     case TMI_DESCRIPTION:
-        return Pick(L"显示 Claude 5 小时 / 7 天窗口的已用额度与剩余重置时间。"
-                    L"数据取自 Claude Code 的本地登录凭据（与 cship 相同的方式），无需额外登录。",
-                    L"Shows Claude 5-hour / 7-day usage and time until reset. "
-                    L"Reads Claude Code's local credentials, the same way cship does.");
+        return Pick(L"显示 Claude / minimax / Google agy 的 5 小时与 7 天已用额度、重置倒计时，"
+                    L"以及运行中 AI 终端的状态圆点。",
+                    L"Shows 5-hour / 7-day usage and reset timers for Claude, minimax, and "
+                    L"Google agy, plus live status dots for running AI terminals.");
     case TMI_AUTHOR:
         return L"littleji";
     case TMI_COPYRIGHT:
@@ -767,13 +948,12 @@ void CClaudeUsagePlugin::OnInitialize(ITrafficMonitor* pApp)
 
 int CClaudeUsagePlugin::GetCommandCount()
 {
-    return 4;
+    return 5;
 }
 
 const wchar_t* CClaudeUsagePlugin::GetCommandName(int command_index)
 {
     const usage::ProviderMode cur = usage::Service::Instance().GetProviderConfig().mode;
-    const bool zh = PluginUseChinese();
     switch (command_index)
     {
     case 0: return Pick(L"立即刷新用量", L"Refresh usage now");
@@ -786,6 +966,10 @@ const wchar_t* CClaudeUsagePlugin::GetCommandName(int command_index)
             ? Pick(L"● minimax 三方", L"● minimax third-party")
             : Pick(L"   切换到 minimax 三方", L"   Switch to minimax third-party");
     case 3:
+        return cur == usage::ProviderMode::Agy
+            ? Pick(L"● Google agy", L"● Google agy")
+            : Pick(L"   切换到 Google agy", L"   Switch to Google agy");
+    case 4:
         return cur == usage::ProviderMode::Auto
             ? Pick(L"● 自动模式", L"● Auto mode")
             : Pick(L"   切换到自动模式", L"   Switch to auto mode");
@@ -801,6 +985,7 @@ void CClaudeUsagePlugin::SwitchProviderMode(const wchar_t* mode_value)
         return;
     ::WritePrivateProfileStringW(L"provider", L"mode", mode_value, ini_path.c_str());
     usage::Service::Instance().ReloadConfig();
+    ForceReloadAgy();
     usage::Service::Instance().RequestRefresh();
 }
 
@@ -809,6 +994,7 @@ void CClaudeUsagePlugin::OnPluginCommand(int command_index, void* /*hWnd*/, void
     switch (command_index)
     {
     case 0:
+        ForceReloadAgy();
         usage::Service::Instance().RequestRefresh();
         break;
     case 1:
@@ -818,6 +1004,9 @@ void CClaudeUsagePlugin::OnPluginCommand(int command_index, void* /*hWnd*/, void
         SwitchProviderMode(L"minimax");
         break;
     case 3:
+        SwitchProviderMode(L"agy");
+        break;
+    case 4:
         SwitchProviderMode(L"auto");
         break;
     }

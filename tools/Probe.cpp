@@ -1,11 +1,13 @@
 /*
  * 命令行探针：不进 TrafficMonitor，直接跑一遍插件的取数与格式化逻辑。
  *
- *   Probe.exe          实际访问 Anthropic 接口，打印用量
+ *   Probe.exe             实际访问 Anthropic 接口，打印用量
+ *   Probe.exe --agy       读取本地 Google agy 额度快照并打印
  *   Probe.exe --selftest  只跑离线解析与格式化的自检，不联网
  *
  * 注意：本程序只打印用量数值，绝不打印 access token。
  */
+#include "../src/AgyUsage.h"
 #include "../src/TimeUtil.h"
 #include "../src/UsageApi.h"
 
@@ -143,6 +145,60 @@ int SelfTest()
         failures += Check(timeutil::FormatTimeToReset(1000 + 6600, 1000) == L"1h50m", L"1h50m");
     }
 
+    // 6. Google agy 本地快照与 statusLine 原始负载解析
+    {
+        const std::string agy_json = R"json({
+            "updated_at": 1786959000,
+            "plan_tier": "Pro",
+            "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
+            "cost": {"total_usd": 0.4213, "estimated": false},
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.72, "reset_time": "2026-08-17T12:00:00Z", "reset_in_seconds": 9000},
+                "gemini-weekly": {"remaining_fraction": 0.9378, "reset_time": "2026-08-24T07:50:32Z", "reset_in_seconds": 560580},
+                "claude-5h": {"remaining_fraction": 0.40, "reset_in_seconds": 7200},
+                "ai-credits": {"remaining_amount": 42}
+            }
+        })json";
+        agy::Snapshot snap;
+        failures += Check(agy::ParseSnapshotJson(agy_json, agy::Config{}, snap), L"agy 解析标准 statusLine 负载");
+        failures += Check(snap.has_data && snap.plan_tier == L"Pro", L"agy plan_tier 解析");
+        failures += Check(snap.model == L"Gemini 4 Neon (High)", L"agy 嵌套 model.display_name 解析");
+        failures += Check(snap.has_cost && snap.cost_usd > 0.42, L"agy 嵌套 cost.total_usd 解析");
+        failures += Check(snap.five_hour.present && snap.five_hour_bucket_id == L"gemini-5h",
+                          L"agy 活跃 Gemini 模型优先选 gemini-5h");
+        failures += Check(snap.five_hour.utilization > 27.9 && snap.five_hour.utilization < 28.1,
+                          L"agy remaining_fraction=0.72 -> utilization=28%");
+        failures += Check(snap.seven_day.present && snap.seven_day_bucket_id == L"gemini-weekly",
+                          L"agy 自动选出 gemini-weekly");
+        failures += Check(snap.buckets.size() == 4, L"agy 保留全部 4 个原始桶含 ai-credits");
+
+        // 显式指定桶名覆盖
+        agy::Config custom_cfg;
+        custom_cfg.five_hour_bucket = L"claude-5h";
+        agy::Snapshot snap_custom;
+        failures += Check(agy::ParseSnapshotJson(agy_json, custom_cfg, snap_custom) &&
+                              snap_custom.five_hour_bucket_id == L"claude-5h" &&
+                              snap_custom.five_hour.utilization > 59.9 &&
+                              snap_custom.five_hour.utilization < 60.1 &&
+                              snap_custom.five_hour.resets_at == 1786959000 + 7200,
+                          L"agy 指定 five_hour_bucket + reset_in_seconds 兜底");
+
+        // Free 账号仅周配额（无 5h）
+        const std::string free_json = R"({
+            "updated_at": 1786959000,
+            "plan_tier": "Free",
+            "quota": {
+                "gemini-weekly": {"remaining_fraction": 0.5, "reset_in_seconds": 300000}
+            }
+        })";
+        agy::Snapshot snap_free;
+        failures += Check(agy::ParseSnapshotJson(free_json, agy::Config{}, snap_free) &&
+                              !snap_free.five_hour.present &&
+                              snap_free.seven_day.present &&
+                              snap_free.seven_day.utilization == 50.0,
+                          L"agy Free 账号仅周配额时 five_hour 不置位");
+    }
+
     PrintLine(L"");
     if (failures == 0)
     {
@@ -201,11 +257,60 @@ int LiveFetch()
     return 0;
 }
 
+int LiveFetchAgy()
+{
+    const agy::Config cfg;
+    PrintLine(L"AGY 快照文件：" + agy::ResolveSnapshotPath(cfg));
+    PrintLine(L"");
+
+    const agy::Snapshot snap = agy::LoadSnapshot(cfg);
+    if (!snap.has_data)
+    {
+        PrintLine(L"读取失败：");
+        PrintLine(snap.error);
+        return 1;
+    }
+
+    const time_t now = ::time(nullptr);
+    if (!snap.plan_tier.empty())
+        PrintLine(L"订阅等级: " + snap.plan_tier);
+    if (!snap.model.empty())
+        PrintLine(L"最近模型: " + snap.model);
+    PrintLine(FormatPeriod(L"AGY 5h", snap.five_hour, now));
+    PrintLine(FormatPeriod(L"AGY 7d", snap.seven_day, now));
+    PrintLine(L"");
+    PrintLine(L"全部配额桶：");
+    for (const agy::Bucket& b : snap.buckets)
+    {
+        std::wstring line = L"  " + b.id + L": ";
+        if (b.has_fraction)
+        {
+            wchar_t pct[32]{};
+            _snwprintf_s(pct, _TRUNCATE, L"已用 %.1f%%", b.utilization);
+            line += pct;
+            if (b.resets_at != 0)
+                line += L" (" + timeutil::FormatTimeToReset(b.resets_at, now) + L")";
+        }
+        if (b.has_amount)
+        {
+            if (b.has_fraction)
+                line += L" · ";
+            wchar_t amt[32]{};
+            _snwprintf_s(amt, _TRUNCATE, L"剩余 %.0f", b.remaining_amount);
+            line += amt;
+        }
+        PrintLine(line);
+    }
+    return 0;
+}
+
 }   // namespace
 
 int wmain(int argc, wchar_t* argv[])
 {
     if (argc > 1 && (std::wstring(argv[1]) == L"--selftest" || std::wstring(argv[1]) == L"-s"))
         return SelfTest();
+    if (argc > 1 && std::wstring(argv[1]) == L"--agy")
+        return LiveFetchAgy();
     return LiveFetch();
 }

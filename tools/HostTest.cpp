@@ -267,9 +267,13 @@ int wmain(int argc, wchar_t* argv[])
     IPluginItem* item_terminals = plugin->GetItem(0);
     IPluginItem* item0 = plugin->GetItem(1);
     IPluginItem* item1 = plugin->GetItem(2);
+    IPluginItem* item_agy_5h = plugin->GetItem(3);
+    IPluginItem* item_agy_7d = plugin->GetItem(4);
     ExerciseItem(item_terminals, L"终端状态");
-    ExerciseItem(item0, L"0");
-    ExerciseItem(item1, L"1");
+    ExerciseItem(item0, L"0 (Claude 5h)");
+    ExerciseItem(item1, L"1 (Claude 7d)");
+    ExerciseItem(item_agy_5h, L"3 (AGY 5h)");
+    ExerciseItem(item_agy_7d, L"4 (AGY 7d)");
 
     // 终端状态项的自绘：没有终端时先验证不崩溃、显示占位文字，
     // 然后造几个假状态文件，验证圆点确实按状态画出了不同颜色——
@@ -360,9 +364,36 @@ int wmain(int argc, wchar_t* argv[])
         Check(::GetFileAttributesW(dead_pid_file.c_str()) != INVALID_FILE_ATTRIBUTES,
               L"死 pid 的状态文件在扫描前确实存在");
 
+        const std::wstring agy_config_dir = MakeTempConfigDir() + L"AgyTest";
+        const std::wstring agy_status_dir = agy_config_dir + L"\\status";
+        ::CreateDirectoryW(agy_config_dir.c_str(), nullptr);
+        ::CreateDirectoryW(agy_status_dir.c_str(), nullptr);
+        {
+            const std::wstring agy_file = agy_status_dir + L"\\agy11111.json";
+            const char* agy_json =
+                "{\"session_id\":\"agy11111\",\"source\":\"agy\",\"model\":\"Gemini 4 Neon (High)\","
+                "\"status\":\"thinking\",\"updated_at\":9999999999,\"cwd\":\"D:\\\\agy\\\\repo\"}";
+            HANDLE f = ::CreateFileW(agy_file.c_str(), GENERIC_WRITE, 0, nullptr,
+                                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE)
+            {
+                DWORD written = 0;
+                ::WriteFile(f, agy_json, static_cast<DWORD>(::strlen(agy_json)), &written, nullptr);
+                ::CloseHandle(f);
+            }
+        }
+
         ::SetEnvironmentVariableW(L"CLAUDE_CONFIG_DIR", status_config_dir.c_str());
+        ::SetEnvironmentVariableW(L"AGY_CONFIG_DIR", agy_config_dir.c_str());
         plugin->DataRequired();   // 第一次调用必定真正扫描（内部节流的计时器还没启动过）
         ::SetEnvironmentVariableW(L"CLAUDE_CONFIG_DIR", nullptr);
+        ::SetEnvironmentVariableW(L"AGY_CONFIG_DIR", nullptr);
+
+        const wchar_t* tip_with_agy = plugin->GetTooltipInfo();
+        Check(tip_with_agy != nullptr &&
+                  std::wstring(tip_with_agy).find(L"[agy]") != std::wstring::npos &&
+                  std::wstring(tip_with_agy).find(L"Gemini 4 Neon (High)") != std::wstring::npos,
+              L"终端状态提示正确合并了 agy 会话（含 [agy] 与模型名）");
 
         Check(::GetFileAttributesW(dead_pid_file.c_str()) == INVALID_FILE_ATTRIBUTES,
               L"死 pid 的状态文件扫描后被删掉了（终端一关图标马上消失，不等超时）");
@@ -425,7 +456,7 @@ int wmain(int argc, wchar_t* argv[])
     }
 
     Line(L"");
-    Check(plugin->GetItem(3) == nullptr, L"越界索引返回空指针");
+    Check(plugin->GetItem(5) == nullptr, L"越界索引返回空指针");
     Check(plugin->GetItem(-1) == nullptr, L"负索引返回空指针");
 
     Line(L"");
@@ -501,6 +532,35 @@ int wmain(int argc, wchar_t* argv[])
         ExerciseCustomDraw(plugin, item0, L"5h@65%/浅色", false, RGB(0xE0, 0xAF, 0x68), true);
 
         ::SetEnvironmentVariableW(L"CLAUDE_USAGE_MONITOR_DEMO", nullptr);
+
+        // AGY 独立显示项的自绘与提示验证（72% -> 警告色 E0AF68，35% -> 正常色）
+        if (item_agy_5h != nullptr && item_agy_7d != nullptr)
+        {
+            ::SetEnvironmentVariableW(L"AGY_USAGE_MONITOR_DEMO", L"72,35");
+            plugin->OnPluginCommand(0, nullptr, nullptr);
+            plugin->DataRequired();
+            Line(std::wstring(L"    AGY 演示数据 5h = ") + Safe(item_agy_5h->GetItemValueText()) +
+                 L"   7d = " + Safe(item_agy_7d->GetItemValueText()));
+            Check(std::wstring(item_agy_5h->GetItemValueText()).find(L"72%") == 0,
+                  L"AGY 5h 数值以 72% 开头");
+            Check(std::wstring(item_agy_7d->GetItemValueText()).find(L"35%") == 0,
+                  L"AGY 7d 数值以 35% 开头");
+            plugin->OnExtenedInfo(ITMPlugin::EI_VALUE_TEXT_COLOR,
+                                  std::to_wstring(static_cast<unsigned long>(kDark)).c_str());
+            ExerciseCustomDraw(plugin, item_agy_5h, L"AGY 5h@72%/深色", true, RGB(0xE0, 0xAF, 0x68), true);
+            ExerciseCustomDraw(plugin, item_agy_7d, L"AGY 7d@35%/深色", true, RGB(0x9E, 0xCE, 0x6A), true);
+
+            const wchar_t* agy_tip = plugin->GetTooltipInfo();
+            Check(agy_tip != nullptr &&
+                      std::wstring(agy_tip).find(L"gemini-5h") != std::wstring::npos &&
+                      std::wstring(agy_tip).find(L"ai-credits") != std::wstring::npos,
+                  L"鼠标提示包含 agy 配额桶与 ai-credits");
+            Check(item_agy_5h->OnMouseEvent(IPluginItem::MT_DBCLICKED, 0, 0, nullptr, 0) == 1,
+                  L"AGY 5h 双击返回 1（已处理）");
+            ::SetEnvironmentVariableW(L"AGY_USAGE_MONITOR_DEMO", nullptr);
+            plugin->OnPluginCommand(0, nullptr, nullptr);
+            plugin->DataRequired();
+        }
     }
 
     Line(L"");

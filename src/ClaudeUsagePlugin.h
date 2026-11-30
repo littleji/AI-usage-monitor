@@ -1,5 +1,5 @@
 /*
- * TrafficMonitor 插件：Claude 用量监控
+ * TrafficMonitor 插件：AI 用量监控
  *
  * 提供三个显示项：
  *   终端状态 -> 每个正在运行的 Claude Code 终端一个 GDI 画的彩色圆点，代表其状态
@@ -23,6 +23,7 @@
 #include "../include/PluginInterface.h"
 #pragma warning(pop)
 
+#include "AgyUsage.h"
 #include "DisplayConfig.h"
 #include "TerminalStatus.h"
 #include "UsageApi.h"
@@ -79,6 +80,8 @@ public:
     {
         K_FIVE_HOUR,
         K_SEVEN_DAY,
+        K_AGY_FIVE_HOUR,
+        K_AGY_SEVEN_DAY,
     };
 
     CUsageItem(CClaudeUsagePlugin& owner, Kind kind) : m_owner(owner), m_kind(kind) {}
@@ -99,8 +102,13 @@ public:
     /** 由插件在 DataRequired 中调用，刷新本项要显示的文本 */
     void Update(const usage::Snapshot& snapshot, time_t now);
 
+    /** 由插件在 DataRequired 中调用，从本地 agy 额度快照刷新本项 */
+    void UpdateFromAgy(const agy::Snapshot& snapshot, time_t now);
+
 private:
+    bool IsAgyKind() const { return m_kind == K_AGY_FIVE_HOUR || m_kind == K_AGY_SEVEN_DAY; }
     const usage::Period* PickPeriod(const usage::Data& data) const;
+    const usage::Period* PickAgyPeriod(const agy::Snapshot& snapshot) const;
     const usage::ItemDisplay& Layout() const;
     /** 数值部分的最坏情况展开，如 "100% (23h59m)"（非自绘时标签由主程序画） */
     std::wstring BuildValueSampleText() const;
@@ -146,9 +154,13 @@ public:
      */
     COLORREF GetBaseTextColor(bool dark_mode) const;
 
+    /** 标记下次 DataRequired 立即重读本地 agy 额度快照 */
+    void ForceReloadAgy() { m_agy_force_reload = true; }
+
 private:
     CClaudeUsagePlugin() = default;
 
+    void RefreshAgySnapshot();
     void BuildTooltip(const usage::Snapshot& snapshot, time_t now);
 
     /** 写入 [provider] mode 并立即重新读取配置 + 触发一次刷新 */
@@ -157,6 +169,12 @@ private:
     CTerminalStatusItem m_item_terminals{ *this };
     CUsageItem m_item_five_hour{ *this, CUsageItem::K_FIVE_HOUR };
     CUsageItem m_item_seven_day{ *this, CUsageItem::K_SEVEN_DAY };
+    CUsageItem m_item_agy_five_hour{ *this, CUsageItem::K_AGY_FIVE_HOUR };
+    CUsageItem m_item_agy_seven_day{ *this, CUsageItem::K_AGY_SEVEN_DAY };
+    agy::Snapshot m_agy_snapshot;
+    unsigned long long m_agy_file_stamp{ 0 };
+    bool m_agy_loaded{ false };
+    bool m_agy_force_reload{ false };
     std::wstring m_tooltip;
     ITrafficMonitor* m_app{ nullptr };
 

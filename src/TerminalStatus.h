@@ -2,8 +2,9 @@
  * Claude 终端状态：显示当前有多少个 Claude Code 终端在运行，以及每个终端的状态。
  *
  * 本插件自己看不到 Claude Code 的进程内部状态，需要 Claude Code 通过 hooks
- * 主动上报——每次 SessionStart / UserPromptSubmit / PreToolUse / Notification /
- * Stop / StopFailure / SessionEnd 事件发生时，由 hook 命令把状态写到
+ * 主动上报——每次 SessionStart / UserPromptSubmit / PostToolUse /
+ * PostToolUseFailure / Notification / Stop / StopFailure / SessionEnd 事件发生时，
+ * 由 hook 命令把状态写到
  *   <CLAUDE_CONFIG_DIR 或 ~/.claude>\status\<session_id>.json
  * 格式形如 {"session_id":"...","status":"thinking","updated_at":1755500000,"cwd":"..."}
  * （具体的 hook 配置见 tools/claude-hook-status.ps1 和 README）。
@@ -59,15 +60,20 @@ enum class State
 struct Entry
 {
     std::wstring session_id;
+    std::wstring source;       /**< 来源标识："claude"（默认）或 "agy" */
+    std::wstring model;        /**< 可选：当前使用的模型名（如 agy 的 Gemini 4 Neon） */
     State state{ State::Idle };
     time_t updated_at{ 0 };
     std::wstring cwd;
-    std::wstring error_type;   /**< 仅 state==Error 时可能有值，来自 StopFailure 的 error_type */
+    std::wstring error_type;   /**< 仅 state==Error 时可能有值，来自 StopFailure / agy Stop 的 error */
     unsigned long pid{ 0 };    /**< 拥有这个终端的进程 PID；0 表示旧格式文件，没有记录 */
 };
 
-/** 状态文件所在目录：<CLAUDE_CONFIG_DIR 或 ~/.claude>\status */
+/** Claude 状态文件所在目录：<CLAUDE_CONFIG_DIR 或 ~/.claude>\status */
 std::wstring GetStatusDir();
+
+/** Google agy 状态文件所在目录：<AGY_CONFIG_DIR 或 ~/.gemini\antigravity-cli>\status */
+std::wstring GetAgyStatusDir();
 
 /**
  * 扫描状态目录，剔除超过 stale_seconds 未更新的文件。

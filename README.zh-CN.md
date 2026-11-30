@@ -225,7 +225,7 @@ ini 里配置如下：
 
 ```ini
 [provider]
-mode=minimax             ; auto | official | minimax
+mode=minimax             ; auto | official | minimax | agy
 
 [minimax]
 host=api.minimaxi.com    ; 留空则从 ANTHROPIC_BASE_URL 抽，都抽不到用 www. 兜底
@@ -234,6 +234,44 @@ token=                   ; Bearer token；留空回退到 ANTHROPIC_AUTH_TOKEN /
 
 切完一次后插件会重读 ini + 立即触发一次刷新，下次抓数就走新 provider，不用重启 TM。
 当前生效的 provider 在鼠标提示第一行能看到（`当前 provider：minimax 三方`）。
+
+### Google 本地 Antigravity CLI (`agy`) 支持
+
+支持通过 `agy` 官方的 `statusLine` 机制（无需逆向私有端口、不读私密凭据、不产生额外网络请求）同步：
+
+- **独立任务栏额度项**：在 TrafficMonitor「显示设置」里勾选 **Google agy 5小时用量** 和 **Google agy 7天用量**，可与 Claude / minimax 同屏并排显示（也可在右键菜单切到 `Google agy` provider 复用原 5h/7d 格子）。
+- **鼠标提示全量配额桶**：自动展示订阅等级、当前模型、全部配额桶（如 `gemini-5h`、`gemini-weekly`、`claude-5h` 等）、`AI Credits` 剩余额度和估算费用；关闭 `agy` 后仍按上次快照在本地继续倒计时。
+- **合并终端状态圆点**：运行中的 `agy` 终端会自动并入任务栏状态圆点（思考/等待工具确认/完成/出错），悬停提示带 `[agy]` 与当前模型标记，关闭终端自动按 PID 清理。
+
+一键安装并写入 `%USERPROFILE%\.gemini\antigravity-cli\settings.json`：
+
+```powershell
+.\build.ps1 -Install 'D:\tools\TrafficMonitor\plugins' -SetupHooks -SetupAgy
+```
+
+> 若你已经在 `settings.json` 里配了自定义 `statusLine.command`，`-SetupAgy` 默认不会覆盖它（如需覆盖可追加 `-ForceAgyStatusLine`）。也可以手动写入：
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "D:\\tools\\TrafficMonitor\\plugins\\claude-hook-status.exe AgyStatusLine",
+    "stack_with_default": true,
+    "enabled": true
+  }
+}
+```
+
+> 注意：Windows 下 `agy` 传给 `cmd /c` 时会把 `command` 内嵌的双引号转义为 `\"` 导致命令识别失败，因此**不要**给路径外层加双引号（若目录含空格，`-SetupAgy` 会自动转 8.3 短路径或生成包装脚本）。
+
+命令行排查本地快照：`.\build\x64-Release\Probe.exe --agy`。如需覆盖默认选桶或自定义路径，可在 `ClaudeUsage.ini` 中配置 `[agy]` 节：
+
+```ini
+[agy]
+snapshot_path=           ; 默认 %USERPROFILE%\.gemini\antigravity-cli\quota-snapshot.json
+five_hour_bucket=        ; 留空自动挑选（按当前活跃模型家族 > gemini > 最高利用率）
+seven_day_bucket=        ; 留空自动挑选
+```
 
 想知道为什么这七个事件缺一不可、以及圆点为什么是 GDI 画出来而不是 emoji 字符？
 见 **[docs/internals.zh-CN.md](docs/internals.zh-CN.md)**。

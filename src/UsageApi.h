@@ -86,6 +86,7 @@ struct Result
  *           OAuth；否则交给对应提供方专用 fetch；最后兜底 ThirdParty。
  *   official 强制走官方 OAuth，忽略 ANTHROPIC_BASE_URL。
  *   minimax 强制走 minimaxi 用量接口（忽略 ANTHROPIC_BASE_URL）。
+ *   agy     读取 Google 本地 Antigravity CLI (agy) 的本地额度快照。
  *
  * minimax 节下的 host/token 优先于同名环境变量——三方提供方的 token 在
  * TrafficMonitor 启动链里不一定能被继承（Listary、计划任务、各类 launcher
@@ -96,6 +97,7 @@ enum class ProviderMode
     Auto,
     Official,
     Minimax,
+    Agy,
 };
 
 struct ProviderConfig
@@ -105,6 +107,12 @@ struct ProviderConfig
     std::wstring minimax_host;
     /** minimax 模式专用：Bearer token；空则回退到 ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY */
     std::wstring minimax_token;
+    /** agy 模式 / 独立 agy 显示项专用：本地额度快照路径（留空走 ~/.gemini/antigravity-cli/quota-snapshot.json） */
+    std::wstring agy_snapshot_path;
+    /** agy 5h 窗口优先桶名（留空自动挑选） */
+    std::wstring agy_five_hour_bucket;
+    /** agy 7d 窗口优先桶名（留空自动挑选） */
+    std::wstring agy_seven_day_bucket;
 };
 
 /** 同步获取一次用量。调用者必须在后台线程中调用，本函数会阻塞数秒。 */

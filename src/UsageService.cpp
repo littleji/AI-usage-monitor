@@ -80,13 +80,14 @@ void Service::LoadConfig(const std::wstring& config_dir)
     _snwprintf_s(buffer, _TRUNCATE, L"%d", clamped);
     ::WritePrivateProfileStringW(L"general", L"refresh_interval", buffer, path.c_str());
 
-    // [provider] mode = auto|official|minimax
+    // [provider] mode = auto|official|minimax|agy
     wchar_t mode_buf[32]{};
     ::GetPrivateProfileStringW(L"provider", L"mode", L"auto",
                                 mode_buf, ARRAYSIZE(mode_buf), path.c_str());
     ProviderMode new_mode = ProviderMode::Auto;
     if (_wcsicmp(mode_buf, L"official") == 0) new_mode = ProviderMode::Official;
     else if (_wcsicmp(mode_buf, L"minimax") == 0) new_mode = ProviderMode::Minimax;
+    else if (_wcsicmp(mode_buf, L"agy") == 0) new_mode = ProviderMode::Agy;
     ::WritePrivateProfileStringW(L"provider", L"mode", mode_buf, path.c_str());
 
     // [minimax] host = api.minimaxi.com（默认 www.minimaxi.com，抽不到 host 时兜底）
@@ -98,11 +99,25 @@ void Service::LoadConfig(const std::wstring& config_dir)
     ::GetPrivateProfileStringW(L"minimax", L"token", L"",
                                 token_buf, ARRAYSIZE(token_buf), path.c_str());
 
+    // [agy] snapshot_path / five_hour_bucket / seven_day_bucket（均留空走自动默认）
+    wchar_t agy_path_buf[512]{};
+    ::GetPrivateProfileStringW(L"agy", L"snapshot_path", L"",
+                                agy_path_buf, ARRAYSIZE(agy_path_buf), path.c_str());
+    wchar_t agy_5h_buf[128]{};
+    ::GetPrivateProfileStringW(L"agy", L"five_hour_bucket", L"",
+                                agy_5h_buf, ARRAYSIZE(agy_5h_buf), path.c_str());
+    wchar_t agy_7d_buf[128]{};
+    ::GetPrivateProfileStringW(L"agy", L"seven_day_bucket", L"",
+                                agy_7d_buf, ARRAYSIZE(agy_7d_buf), path.c_str());
+
     {
         ::EnterCriticalSection(&m_lock);
         m_provider_cfg.mode = new_mode;
         m_provider_cfg.minimax_host = host_buf;
         m_provider_cfg.minimax_token = token_buf;
+        m_provider_cfg.agy_snapshot_path = agy_path_buf;
+        m_provider_cfg.agy_five_hour_bucket = agy_5h_buf;
+        m_provider_cfg.agy_seven_day_bucket = agy_7d_buf;
         ::LeaveCriticalSection(&m_lock);
     }
 }
@@ -216,7 +231,7 @@ void Service::Run()
     // HostTest/Probe，都会让新进程一启动就立刻再发一次请求，几秒内就能连续撞上
     // HTTP 429。这里只在启动时补一次这个等待，把请求间隔的下限（kMinRefreshInterval）
     // 也套用到"进程刚启动"这个时刻上；跑起来之后的节奏仍由下面的 interval/退避控制。
-    if (!m_config_path.empty())
+    if (!m_config_path.empty() && GetProviderConfig().mode != ProviderMode::Agy)
     {
         const time_t last_fetch_at = ReadLastFetchAt(m_config_path);
         if (last_fetch_at > 0)
@@ -236,11 +251,12 @@ void Service::Run()
 
     for (;;)
     {
+        const bool is_agy = (GetProviderConfig().mode == ProviderMode::Agy);
         const int retry_after = FetchOnce();
-        if (!m_config_path.empty())
+        if (!m_config_path.empty() && !is_agy)
             WriteLastFetchAt(m_config_path, ::time(nullptr));
 
-        const int interval = GetRefreshInterval();
+        const int interval = is_agy ? 5 : GetRefreshInterval();
         int delay_seconds = interval;
         {
             ::EnterCriticalSection(&m_lock);

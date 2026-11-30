@@ -90,17 +90,22 @@ COLR/CPAL 彩色字体表 —— 它只按 `SetTextColor` 设的单一颜色画�
 
 ## 每个 hook 事件为什么都需要
 
-插件看不到 Claude Code 进程内部，状态只能靠上报。这七个事件各有各的不可替代性：
+插件看不到 Claude Code 进程内部，状态只能靠上报。这八个事件各有各的不可替代性：
 
 **要 `StopFailure`，不能只有 `Stop`。** `Stop` 只在一轮回复**正常**结束时触发，且完全不带
 错误信息。真正的失败信号 —— `rate_limit`、`overloaded`、`authentication_failed` 等，
 以 `error_type` 的形式出现 —— 只在 `StopFailure` 里有。没有它，红色状态根本无法到达。
 
-**`PreToolUse` 修的是「一直黄着不变蓝」的 bug。** 通过权限确认之后不会触发新的
-`UserPromptSubmit` —— 那不是新一轮用户输入，Claude 只是在继续当前这一轮。于是就没有任何
-事件能把状态从「等待」拉回「思考」，圆点会一直黄到这轮结束、被 `Stop` 转绿为止，
-而这期间 Claude 明明在干活，显示是错的。`PreToolUse` 在工具真正执行前触发，权限一旦通过
-它必然会来，所以拿它当「确实又在干活了」的信号。
+**`PostToolUse` / `PostToolUseFailure` 修的是「一直黄着不变蓝」的 bug。** 通过权限确认、
+或者回答完 `AskUserQuestion` 之后不会触发新的 `UserPromptSubmit` —— 那不是新一轮用户输入，
+Claude 只是在继续当前这一轮。没有别的事件的话，状态就没法从「等待」拉回「思考」，圆点会
+一直黄到这轮结束、被 `Stop` 转绿为止，而这期间 Claude 明明在干活，显示是错的。
+
+早期版本用的是 `PreToolUse`，但它修不了：触发顺序是 `PreToolUse` → 弹权限框
+（`Notification`）→ 用户批准 → 工具执行 → `PostToolUse`。`PreToolUse` 在弹框之前就已经
+触发过，批准后不会再来。`PostToolUse`（工具报错时是 `PostToolUseFailure`）在用户做完决定、
+工具跑完之后才触发，才是真正的「又在干活了」信号。`PostToolUseFailure` 带
+`is_interrupt: true` 表示用户按了 Esc、这一轮已经结束，直接忽略。
 
 **`Notification` 不能当成单一状态处理。** 它的 `notification_type` 取值相当杂
 （`permission_prompt`、`idle_prompt`、`auth_success`、`elicitation_*`、`agent_completed` 等），

@@ -128,6 +128,10 @@ void DisplayConfig::Load(const std::wstring& config_dir)
     five_hour.format = ReadString(path, L"five_hour_format", five_hour.format);
     seven_day.label = ReadString(path, L"seven_day_label", seven_day.label);
     seven_day.format = ReadString(path, L"seven_day_format", seven_day.format);
+    agy_five_hour.label = ReadString(path, L"agy_five_hour_label", agy_five_hour.label);
+    agy_five_hour.format = ReadString(path, L"agy_five_hour_format", agy_five_hour.format);
+    agy_seven_day.label = ReadString(path, L"agy_seven_day_label", agy_seven_day.label);
+    agy_seven_day.format = ReadString(path, L"agy_seven_day_format", agy_seven_day.format);
 
     const int stale = ::GetPrivateProfileIntW(kSection, L"terminal_stale_minutes",
                                               terminal_stale_minutes, path.c_str());
@@ -156,6 +160,10 @@ void DisplayConfig::Load(const std::wstring& config_dir)
     WriteString(path, L"five_hour_format", five_hour.format);
     WriteString(path, L"seven_day_label", seven_day.label);
     WriteString(path, L"seven_day_format", seven_day.format);
+    WriteString(path, L"agy_five_hour_label", agy_five_hour.label);
+    WriteString(path, L"agy_five_hour_format", agy_five_hour.format);
+    WriteString(path, L"agy_seven_day_label", agy_seven_day.label);
+    WriteString(path, L"agy_seven_day_format", agy_seven_day.format);
     WriteInt(path, L"terminal_stale_minutes", terminal_stale_minutes);
     WriteInt(path, L"terminal_max_icons", terminal_max_icons);
     WriteString(path, L"terminal_thinking_color", ColorToString(terminal_thinking_color));

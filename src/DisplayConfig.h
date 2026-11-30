@@ -54,6 +54,8 @@ struct DisplayConfig
 
     ItemDisplay five_hour{ L"5h", L"{pct}% ({reset})" };
     ItemDisplay seven_day{ L"7d", L"{pct}% ({reset})" };
+    ItemDisplay agy_five_hour{ L"agy 5h", L"{pct}% ({reset})" };
+    ItemDisplay agy_seven_day{ L"agy 7d", L"{pct}% ({reset})" };
 
     /**
      * 终端状态项：超过该分钟数未更新的状态文件视为死会话（终端崩溃/被强制关闭，
