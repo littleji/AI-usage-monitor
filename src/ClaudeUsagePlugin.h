@@ -144,6 +144,7 @@ public:
     int GetCommandCount() override;
     const wchar_t* GetCommandName(int command_index) override;
     void OnPluginCommand(int command_index, void* hWnd, void* para) override;
+    int IsCommandChecked(int command_index) override;
 
     const usage::DisplayConfig& Display() const { return m_display; }
 

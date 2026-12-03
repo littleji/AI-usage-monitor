@@ -247,10 +247,11 @@ scenarios and you'll need to switch manually:
 or pick from the right-click menu on the plugin item:
 
 ```
-● minimax third-party      ← currently selected
-   Switch to Anthropic official
-   Switch to Auto mode
 Refresh usage now
+   Switch to Anthropic Claude
+● MiniMax                   ← currently selected
+   Switch to Google AGY
+   Switch to Auto mode
 ```
 
 ini config:

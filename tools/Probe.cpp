@@ -51,6 +51,14 @@ std::wstring FormatPeriod(const wchar_t* label, const usage::Period& period, tim
     if (!period.present)
         return std::wstring(label) + L": N/A (接口未返回此窗口)";
 
+    if (period.resets_at > 0 && now >= period.resets_at)
+    {
+        wchar_t prev[16]{};
+        _snwprintf_s(prev, _TRUNCATE, L"%.0f%%", period.utilization);
+        return std::wstring(label) + L": -- (已重置，等待刷新；上周期 " + prev +
+               L"，重置于 " + timeutil::FormatResetAt(period.resets_at, now) + L")";
+    }
+
     wchar_t percent[16]{};
     _snwprintf_s(percent, _TRUNCATE, L"%.0f%%", period.utilization);
 
@@ -197,6 +205,26 @@ int SelfTest()
                               snap_free.seven_day.present &&
                               snap_free.seven_day.utilization == 50.0,
                           L"agy Free 账号仅周配额时 five_hour 不置位");
+
+        // Claude 模型自动匹配 3p-* 桶，且 1970-01-01T00:00:00Z 视为无倒计时 (resets_at=0)
+        const std::string tp_json = R"json({
+            "updated_at": 1796113624,
+            "plan_tier": "Google AI Pro",
+            "model": "Claude Opus 5.5 (Medium)",
+            "quota": {
+                "3p-5h": {"remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z", "reset_in_seconds": 0},
+                "3p-weekly": {"remaining_fraction": 0.55, "reset_time": "2026-12-07T08:08:58Z", "reset_in_seconds": 517313},
+                "gemini-5h": {"remaining_fraction": 0.90, "reset_time": "2026-12-01T11:07:56Z", "reset_in_seconds": 9651},
+                "gemini-weekly": {"remaining_fraction": 0.97, "reset_time": "2026-12-08T06:07:56Z", "reset_in_seconds": 596451}
+            }
+        })json";
+        agy::Snapshot snap_tp;
+        failures += Check(agy::ParseSnapshotJson(tp_json, agy::Config{}, snap_tp) &&
+                              snap_tp.five_hour_bucket_id == L"3p-5h" &&
+                              snap_tp.five_hour.utilization == 0.0 &&
+                              snap_tp.five_hour.resets_at == 0 &&
+                              snap_tp.seven_day_bucket_id == L"3p-weekly",
+                          L"agy Claude 模型优先选 3p-* 桶且 1970-01-01 重置时间归一化为 0");
     }
 
     PrintLine(L"");
@@ -285,11 +313,20 @@ int LiveFetchAgy()
         std::wstring line = L"  " + b.id + L": ";
         if (b.has_fraction)
         {
-            wchar_t pct[32]{};
-            _snwprintf_s(pct, _TRUNCATE, L"已用 %.1f%%", b.utilization);
-            line += pct;
-            if (b.resets_at != 0)
-                line += L" (" + timeutil::FormatTimeToReset(b.resets_at, now) + L")";
+            if (b.resets_at > 0 && now >= b.resets_at)
+            {
+                wchar_t pct[32]{};
+                _snwprintf_s(pct, _TRUNCATE, L"已重置，等待刷新（上周期 %.1f%%）", b.utilization);
+                line += pct;
+            }
+            else
+            {
+                wchar_t pct[32]{};
+                _snwprintf_s(pct, _TRUNCATE, L"已用 %.1f%%", b.utilization);
+                line += pct;
+                if (b.resets_at != 0)
+                    line += L" (" + timeutil::FormatTimeToReset(b.resets_at, now) + L")";
+            }
         }
         if (b.has_amount)
         {

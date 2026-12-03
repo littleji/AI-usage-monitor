@@ -68,7 +68,6 @@ void Service::LoadConfig(const std::wstring& config_dir)
     if (path.back() != L'\\' && path.back() != L'/')
         path += L'\\';
     path += L"ClaudeUsage.ini";
-    m_config_path = path;
 
     const int interval = ::GetPrivateProfileIntW(L"general", L"refresh_interval",
                                                  GetRefreshInterval(), path.c_str());
@@ -112,12 +111,22 @@ void Service::LoadConfig(const std::wstring& config_dir)
 
     {
         ::EnterCriticalSection(&m_lock);
+        const bool mode_changed = (m_provider_cfg.mode != new_mode);
+        m_config_path = path;
         m_provider_cfg.mode = new_mode;
         m_provider_cfg.minimax_host = host_buf;
         m_provider_cfg.minimax_token = token_buf;
         m_provider_cfg.agy_snapshot_path = agy_path_buf;
         m_provider_cfg.agy_five_hour_bucket = agy_5h_buf;
         m_provider_cfg.agy_seven_day_bucket = agy_7d_buf;
+        if (mode_changed)
+        {
+            // 切换 provider 时清掉旧 provider 遗留的快照，避免新 provider 取数失败时继续展示旧源数据
+            m_snapshot.has_data = false;
+            m_snapshot.data = Data{};
+            m_snapshot.last_error.clear();
+            m_snapshot.base_url.clear();
+        }
         ::LeaveCriticalSection(&m_lock);
     }
 }
@@ -167,13 +176,21 @@ ProviderConfig Service::GetProviderConfig() const
     return copy;
 }
 
+std::wstring Service::GetConfigPath() const
+{
+    ::EnterCriticalSection(&m_lock);
+    std::wstring copy = m_config_path;
+    ::LeaveCriticalSection(&m_lock);
+    return copy;
+}
+
 void Service::ReloadConfig()
 {
-    if (m_config_path.empty())
+    std::wstring dir = GetConfigPath();
+    if (dir.empty())
         return;
     // 复用 LoadConfig 的读取逻辑——它已经把每个键写到 ini 里，
     // 但我们并不重新发现 config_dir，所以从 m_config_path 抽目录名传回去。
-    std::wstring dir = m_config_path;
     while (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/')
         dir.pop_back();
     if (!dir.empty())
@@ -231,9 +248,10 @@ void Service::Run()
     // HostTest/Probe，都会让新进程一启动就立刻再发一次请求，几秒内就能连续撞上
     // HTTP 429。这里只在启动时补一次这个等待，把请求间隔的下限（kMinRefreshInterval）
     // 也套用到"进程刚启动"这个时刻上；跑起来之后的节奏仍由下面的 interval/退避控制。
-    if (!m_config_path.empty() && GetProviderConfig().mode != ProviderMode::Agy)
+    const std::wstring init_config_path = GetConfigPath();
+    if (!init_config_path.empty() && GetProviderConfig().mode != ProviderMode::Agy)
     {
-        const time_t last_fetch_at = ReadLastFetchAt(m_config_path);
+        const time_t last_fetch_at = ReadLastFetchAt(init_config_path);
         if (last_fetch_at > 0)
         {
             const time_t now = ::time(nullptr);
@@ -253,8 +271,9 @@ void Service::Run()
     {
         const bool is_agy = (GetProviderConfig().mode == ProviderMode::Agy);
         const int retry_after = FetchOnce();
-        if (!m_config_path.empty() && !is_agy)
-            WriteLastFetchAt(m_config_path, ::time(nullptr));
+        const std::wstring cfg_path = GetConfigPath();
+        if (!cfg_path.empty() && !is_agy)
+            WriteLastFetchAt(cfg_path, ::time(nullptr));
 
         const int interval = is_agy ? 5 : GetRefreshInterval();
         int delay_seconds = interval;
@@ -273,9 +292,9 @@ void Service::Run()
             }
             else if (failed)
             {
-                // 服务端明确给了 Retry-After 就照做，否则用指数退避
+                // 服务端明确给了 Retry-After 就照做（上限 1 天，防异常头导致毫秒溢出），否则用指数退避
                 delay_seconds = (retry_after > 0)
-                                    ? retry_after
+                                    ? std::min(retry_after, 86400)
                                     : std::min(retry_delay, interval);
                 retry_delay = std::min(retry_delay * 2, kMaxRetryDelay);
             }

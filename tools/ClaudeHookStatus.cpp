@@ -16,6 +16,7 @@
  * <配置目录>\hook-debug.log，用于排查。
  */
 #include "../src/Json.h"
+#include "../src/TimeUtil.h"
 
 #include <windows.h>
 #include <objbase.h>
@@ -24,6 +25,7 @@
 #include <cstdio>
 #include <ctime>
 #include <iomanip>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -436,9 +438,114 @@ std::string FormatJsonNumber(double value)
     return oss.str();
 }
 
+struct QuotaBucket
+{
+    bool has_fraction{ false };
+    double remaining_fraction{ 0.0 };
+    bool has_amount{ false };
+    double remaining_amount{ 0.0 };
+    std::string reset_time;
+    bool has_reset_in_seconds{ false };
+    long long reset_in_seconds{ 0 };
+    bool disabled{ false };
+    // 归一化后的重置时间戳：0 表示无倒计时（如尚未开始消费的 1970-01-01T00:00:00Z）
+    long long reset_epoch{ 0 };
+};
+
+bool ParseQuotaBucket(const mjson::Value& node, long long base_time, QuotaBucket& out)
+{
+    if (node.type != mjson::Value::T_OBJECT)
+        return false;
+
+    QuotaBucket b;
+    double num = 0.0;
+    if (node.GetNumber("remaining_fraction", num))
+    {
+        b.has_fraction = true;
+        b.remaining_fraction = num;
+    }
+    if (node.GetNumber("remaining_amount", num))
+    {
+        b.has_amount = true;
+        b.remaining_amount = num;
+    }
+    if (node.GetString("reset_time", b.reset_time) && !b.reset_time.empty())
+    {
+        time_t epoch = 0;
+        if (timeutil::Iso8601ToEpoch(b.reset_time, epoch) && epoch > 0)
+            b.reset_epoch = static_cast<long long>(epoch);
+    }
+    if (node.GetNumber("reset_in_seconds", num))
+    {
+        b.has_reset_in_seconds = true;
+        b.reset_in_seconds = static_cast<long long>(num);
+        if (b.reset_epoch == 0 && b.reset_in_seconds > 0 && base_time > 0)
+            b.reset_epoch = base_time + b.reset_in_seconds;
+    }
+    node.GetBool("disabled", b.disabled);
+
+    if (!b.has_fraction && !b.has_amount)
+        return false;
+    out = std::move(b);
+    return true;
+}
+
+/**
+ * 防止历史 agy 会话的过期缓存覆盖更新的额度快照：
+ * 多个 agy 终端共存、或额度重置后继续在昨天打开的老会话里发言时，老进程在
+ * doRefreshQuota 完成前会继续通过 statusLine 推送旧窗口的剩余比例与过期 reset_time。
+ * 这里按桶做单调保护，只允许向前推进，不允许回退到旧周期或更早的余额快照。
+ */
+bool ShouldKeepExistingBucket(const QuotaBucket& existing, const QuotaBucket& incoming, long long now)
+{
+    // 非比例桶（如 ai-credits）无周期概念且可充值，始终以最新上报为准
+    if (!existing.has_fraction || !incoming.has_fraction)
+        return false;
+
+    constexpr long long kCycleSkewSeconds = 60;
+    const bool ex_expired = (existing.reset_epoch > 0 && existing.reset_epoch <= now);
+    const bool in_expired = (incoming.reset_epoch > 0 && incoming.reset_epoch <= now);
+    const bool ex_active = (existing.reset_epoch > now);
+    const bool in_active = (incoming.reset_epoch > now);
+    const bool ex_reset_full = (existing.reset_epoch == 0 && existing.remaining_fraction >= 0.999);
+    const bool in_reset_full = (incoming.reset_epoch == 0 && incoming.remaining_fraction >= 0.999);
+
+    // 1. 新上报的桶本身已经过期：绝不覆盖现有仍有效或已干净重置为满额的桶
+    if (in_expired)
+    {
+        if (ex_active || ex_reset_full)
+            return true;
+        if (ex_expired && existing.reset_epoch > incoming.reset_epoch)
+            return true;
+        return false;
+    }
+
+    // 2. 新旧都处于有效未来窗口
+    if (ex_active && in_active)
+    {
+        // 新上报属于更旧的重置周期（例如 12-05 企图覆盖 12-08）
+        if (incoming.reset_epoch + kCycleSkewSeconds < existing.reset_epoch)
+            return true;
+        // 新上报属于更新的重置周期 -> 接受
+        if (incoming.reset_epoch > existing.reset_epoch + kCycleSkewSeconds)
+            return false;
+        // 同一周期内剩余比例只减不增：老空闲终端缓存的更高 remaining 不能覆盖新消耗
+        if (incoming.remaining_fraction > existing.remaining_fraction + 0.0005)
+            return true;
+        return false;
+    }
+
+    // 3. 现有桶仍在有效期内，拒绝未初始化会话上报的默认满额/零时间戳覆盖它
+    if (ex_active && in_reset_full && existing.reset_epoch > now + kCycleSkewSeconds)
+        return true;
+
+    return false;
+}
+
 /**
  * 把 agy statusLine 负载中的 quota / plan_tier / model / cost 脱敏后原子写入
  * <agy_dir>\quota-snapshot.json（故意不写入 email、transcript_path 等隐私字段）。
+ * 写入前与现有快照按桶合并，防止老会话的过期缓存回滚新周期额度。
  */
 void WriteAgyQuotaSnapshot(const std::wstring& agy_dir, const mjson::Value& payload,
                            const std::string& model_name, long long now)
@@ -446,6 +553,82 @@ void WriteAgyQuotaSnapshot(const std::wstring& agy_dir, const mjson::Value& payl
     const mjson::Value* quota = payload.FindObject("quota");
     if (quota == nullptr || quota->object.empty())
         return;
+
+    const std::wstring snapshot_path = agy_dir + L"\\quota-snapshot.json";
+
+    // 读取现有快照中的桶用于防回退合并
+    std::map<std::string, QuotaBucket> existing_buckets;
+    {
+        std::string existing_text;
+        mjson::Value existing_root;
+        if (ReadWholeFile(snapshot_path, existing_text) &&
+            mjson::Parse(existing_text, existing_root) &&
+            existing_root.type == mjson::Value::T_OBJECT)
+        {
+            double ex_updated_raw = 0.0;
+            const long long ex_updated =
+                (existing_root.GetNumber("updated_at", ex_updated_raw) && ex_updated_raw > 0.0)
+                    ? static_cast<long long>(ex_updated_raw)
+                    : now;
+            if (const mjson::Value* ex_quota = existing_root.FindObject("quota"))
+            {
+                for (const auto& kv : ex_quota->object)
+                {
+                    QuotaBucket b;
+                    if (ParseQuotaBucket(kv.second, ex_updated, b))
+                        existing_buckets[kv.first] = std::move(b);
+                }
+            }
+        }
+    }
+
+    std::map<std::string, QuotaBucket> merged_buckets;
+    int preserved_count = 0;
+    for (const auto& kv : quota->object)
+    {
+        QuotaBucket incoming;
+        if (!ParseQuotaBucket(kv.second, now, incoming))
+            continue;
+
+        const auto it = existing_buckets.find(kv.first);
+        if (it != existing_buckets.end() && ShouldKeepExistingBucket(it->second, incoming, now))
+        {
+            QuotaBucket kept = it->second;
+            if (kept.has_reset_in_seconds || kept.reset_epoch > 0)
+            {
+                kept.has_reset_in_seconds = true;
+                kept.reset_in_seconds = (kept.reset_epoch > now) ? (kept.reset_epoch - now) : 0;
+            }
+            merged_buckets[kv.first] = std::move(kept);
+            ++preserved_count;
+        }
+        else
+        {
+            merged_buckets[kv.first] = std::move(incoming);
+        }
+    }
+
+    // 现有快照里未过期但本次 payload 暂未包含的桶也一并保留
+    for (const auto& kv : existing_buckets)
+    {
+        if (merged_buckets.find(kv.first) != merged_buckets.end())
+            continue;
+        const QuotaBucket& ex = kv.second;
+        const bool ex_expired = (ex.reset_epoch > 0 && ex.reset_epoch <= now);
+        if (!ex_expired)
+        {
+            QuotaBucket kept = ex;
+            if (kept.has_reset_in_seconds || kept.reset_epoch > 0)
+            {
+                kept.has_reset_in_seconds = true;
+                kept.reset_in_seconds = (kept.reset_epoch > now) ? (kept.reset_epoch - now) : 0;
+            }
+            merged_buckets[kv.first] = std::move(kept);
+        }
+    }
+
+    if (merged_buckets.empty())
+        return;   // quota 下没有任何对象条目，不覆盖旧快照
 
     std::string json = "{\"updated_at\":" + std::to_string(now);
 
@@ -474,10 +657,8 @@ void WriteAgyQuotaSnapshot(const std::wstring& agy_dir, const mjson::Value& payl
 
     json += ",\"quota\":{";
     bool first_bucket = true;
-    for (const auto& kv : quota->object)
+    for (const auto& kv : merged_buckets)
     {
-        if (kv.second.type != mjson::Value::T_OBJECT)
-            continue;
         if (!first_bucket)
             json += ',';
         first_bucket = false;
@@ -491,32 +672,29 @@ void WriteAgyQuotaSnapshot(const std::wstring& agy_dir, const mjson::Value& payl
             first_field = false;
         };
 
-        const mjson::Value& node = kv.second;
-        double num = 0.0;
-        if (node.GetNumber("remaining_fraction", num))
+        const QuotaBucket& b = kv.second;
+        if (b.has_fraction)
         {
             add_comma();
-            json += "\"remaining_fraction\":" + FormatJsonNumber(num);
+            json += "\"remaining_fraction\":" + FormatJsonNumber(b.remaining_fraction);
         }
-        if (node.GetNumber("remaining_amount", num))
+        if (b.has_amount)
         {
             add_comma();
-            json += "\"remaining_amount\":" + FormatJsonNumber(num);
+            json += "\"remaining_amount\":" + FormatJsonNumber(b.remaining_amount);
         }
-        std::string reset_time;
-        if (node.GetString("reset_time", reset_time) && !reset_time.empty())
+        if (!b.reset_time.empty())
         {
             add_comma();
             json += "\"reset_time\":";
-            AppendJsonString(json, reset_time);
+            AppendJsonString(json, b.reset_time);
         }
-        if (node.GetNumber("reset_in_seconds", num))
+        if (b.has_reset_in_seconds)
         {
             add_comma();
-            json += "\"reset_in_seconds\":" + std::to_string(static_cast<long long>(num));
+            json += "\"reset_in_seconds\":" + std::to_string(b.reset_in_seconds);
         }
-        bool disabled = false;
-        if (node.GetBool("disabled", disabled) && disabled)
+        if (b.disabled)
         {
             add_comma();
             json += "\"disabled\":true";
@@ -525,12 +703,9 @@ void WriteAgyQuotaSnapshot(const std::wstring& agy_dir, const mjson::Value& payl
     }
     json += "}}";
 
-    if (first_bucket)
-        return;   // quota 下没有任何对象条目，不覆盖旧快照
-
-    const std::wstring snapshot_path = agy_dir + L"\\quota-snapshot.json";
     const bool ok = WriteTextAtomic(snapshot_path, json);
-    DebugLog(std::string("agy quota snapshot ") + (ok ? "ok" : "FAILED"));
+    DebugLog(std::string("agy quota snapshot ") + (ok ? "ok" : "FAILED") +
+             " preserved=" + std::to_string(preserved_count));
 }
 
 /**

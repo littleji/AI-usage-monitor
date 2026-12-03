@@ -23,10 +23,10 @@ const wchar_t* ProviderModeLabel(usage::ProviderMode m, bool zh)
 {
     switch (m)
     {
-    case usage::ProviderMode::Official: return zh ? L"Anthropic 官方" : L"Anthropic official";
-    case usage::ProviderMode::Minimax:  return zh ? L"minimax 三方" : L"minimax third-party";
-    case usage::ProviderMode::Agy:      return zh ? L"Google agy（本地快照）" : L"Google agy (local snapshot)";
-    case usage::ProviderMode::Auto:     return zh ? L"自动（看 ANTHROPIC_BASE_URL）" : L"Auto (per ANTHROPIC_BASE_URL)";
+    case usage::ProviderMode::Official: return L"Anthropic Claude";
+    case usage::ProviderMode::Minimax:  return L"MiniMax";
+    case usage::ProviderMode::Agy:      return L"Google Gemini";
+    case usage::ProviderMode::Auto:     return zh ? L"自动模式（按 ANTHROPIC_BASE_URL）" : L"Auto mode (per ANTHROPIC_BASE_URL)";
     }
     return L"";
 }
@@ -40,6 +40,72 @@ std::wstring FormatPercent(double utilization)
     _snwprintf_s(buffer, _TRUNCATE, L"%.0f%%", utilization);
     return buffer;
 }
+
+/** 取路径末级目录名（例如 D:\a\b\proj -> proj）；根路径如 D:\ 原样保留 */
+std::wstring BasenameOf(const std::wstring& path)
+{
+    size_t end = path.size();
+    while (end > 0 && (path[end - 1] == L'\\' || path[end - 1] == L'/'))
+        --end;
+    if (end == 0)
+        return path;
+    const size_t sep = path.find_last_of(L"\\/", end - 1);
+    if (sep == std::wstring::npos)
+        return path.substr(0, end);
+    return path.substr(sep + 1, end - sep - 1);
+}
+
+/** 按 UTF-16 代理对安全截断，超出 max_chars 时末尾补 "..." */
+void TruncateSafe(std::wstring& text, size_t max_chars)
+{
+    if (text.size() <= max_chars)
+        return;
+    if (max_chars <= 3)
+    {
+        text.resize(max_chars);
+        return;
+    }
+    size_t cut = max_chars - 3;
+    if (cut > 0 && text[cut - 1] >= 0xD800 && text[cut - 1] <= 0xDBFF)
+        --cut;
+    text.resize(cut);
+    text += L"...";
+}
+
+/** 折叠换行/多余空白为单行并限制长度，防止长报错或长路径撑爆鼠标提示 */
+std::wstring SingleLineClip(const std::wstring& text, size_t max_chars)
+{
+    std::wstring out;
+    out.reserve(std::min(text.size(), max_chars + 1));
+    bool prev_space = false;
+    for (wchar_t ch : text)
+    {
+        if (ch == L'\r' || ch == L'\n' || ch == L'\t')
+            ch = L' ';
+        if (ch == L' ')
+        {
+            if (out.empty() || prev_space)
+                continue;
+            prev_space = true;
+        }
+        else
+        {
+            prev_space = false;
+        }
+        out.push_back(ch);
+    }
+    while (!out.empty() && out.back() == L' ')
+        out.pop_back();
+    TruncateSafe(out, max_chars);
+    return out;
+}
+
+// TrafficMonitor 主程序（MFC CToolTipCtrl::UpdateTipText）对主程序自带提示与所有插件
+// GetTooltipInfo() 拼接后的总长度有 1024 字符硬上限（TrafficMonitor Issue #2413），
+// 超过会抛出 CInvalidArgException 并弹出「遇到不适当的参数。」。
+// 这里把本插件单次返回的提示严格控制在 380 字符以内，为主程序及其他插件留足余量。
+constexpr size_t kMaxTooltipChars = 380;
+constexpr size_t kMaxTooltipTerminals = 5;
 
 /** 用纯色填充一块矩形 */
 void FillSolid(HDC dc, const RECT& rect, COLORREF color)
@@ -150,8 +216,8 @@ const wchar_t* CUsageItem::GetItemName() const
     {
     case K_FIVE_HOUR:     return Pick(L"Claude 5小时用量", L"Claude 5h Usage");
     case K_SEVEN_DAY:     return Pick(L"Claude 7天用量", L"Claude 7d Usage");
-    case K_AGY_FIVE_HOUR: return Pick(L"Google agy 5小时用量", L"Google agy 5h Usage");
-    case K_AGY_SEVEN_DAY: return Pick(L"Google agy 7天用量", L"Google agy 7d Usage");
+    case K_AGY_FIVE_HOUR: return Pick(L"Google Gemini 5小时用量", L"Google Gemini 5h Usage");
+    case K_AGY_SEVEN_DAY: return Pick(L"Google Gemini 7天用量", L"Google Gemini 7d Usage");
     }
     return L"";
 }
@@ -375,6 +441,20 @@ void CUsageItem::UpdateFromAgy(const agy::Snapshot& snapshot, time_t now)
             m_value_text = L"N/A";
             m_percent = -1.0;
         }
+        else if (period->resets_at > 0 && now >= period->resets_at)
+        {
+            // 该周期已经过了重置时刻，但快照尚未收到新一轮数据（例如老会话刚唤醒）：
+            // 不沿用上一周期的旧百分比，也不伪造 0%（避免与真实已用 0% 混淆），
+            // 直接置为未知状态并提示已重置，等新周期数据到达后再恢复百分比与进度条。
+            m_percent = -1.0;
+            m_value_text = Pick(L"-- (已重置)", L"-- (reset)");
+        }
+        else if (period->resets_at == 0 && period->utilization <= 0.01)
+        {
+            // 新周期已重置且尚未产生消耗（agy 返回 remaining_fraction=1, reset_time=1970-01-01）
+            m_percent = 0.0;
+            m_value_text = usage::ApplyFormat(layout.format, 0.0, L"--", L"--");
+        }
         else
         {
             m_percent = period->utilization;
@@ -416,6 +496,20 @@ void CUsageItem::Update(const usage::Snapshot& snapshot, time_t now)
             m_value_text = L"N/A";
             m_percent = -1.0;
         }
+        else if (period->resets_at > 0 && now >= period->resets_at)
+        {
+            // 该周期已经过了重置时刻，但快照尚未收到新一轮数据（例如老会话刚唤醒）：
+            // 不沿用上一周期的旧百分比，也不伪造 0%（避免与真实已用 0% 混淆），
+            // 直接置为未知状态并提示已重置，等新周期数据到达后再恢复百分比与进度条。
+            m_percent = -1.0;
+            m_value_text = Pick(L"-- (已重置)", L"-- (reset)");
+        }
+        else if (period->resets_at == 0 && period->utilization <= 0.01)
+        {
+            // 新周期已重置且尚未产生消耗（agy 返回 remaining_fraction=1, reset_time=1970-01-01）
+            m_percent = 0.0;
+            m_value_text = usage::ApplyFormat(layout.format, 0.0, L"--", L"--");
+        }
         else
         {
             m_percent = period->utilization;
@@ -434,7 +528,7 @@ void CUsageItem::Update(const usage::Snapshot& snapshot, time_t now)
 
 const wchar_t* CTerminalStatusItem::GetItemName() const
 {
-    return Pick(L"AI 终端状态 (Claude/agy)", L"AI Terminal Status (Claude/agy)");
+    return Pick(L"AI 终端状态 (Claude/Gemini)", L"AI Terminal Status (Claude/Gemini)");
 }
 
 const wchar_t* CTerminalStatusItem::GetItemId() const
@@ -599,13 +693,14 @@ std::wstring CTerminalStatusItem::BuildTooltipSection(bool zh) const
 
     if (m_entries.empty())
     {
-        text += zh ? L"  终端无AI应用（没有检测到运行中的终端，或还没配置 hooks / agy statusLine）\n"
-                   : L"  No AI running (no terminals detected, or hooks / agy statusLine aren't set up)\n";
+        text += zh ? L"  终端无AI应用\n" : L"  No AI running\n";
         return text;
     }
 
-    for (const terminals::Entry& entry : m_entries)
+    const size_t shown = std::min(m_entries.size(), kMaxTooltipTerminals);
+    for (size_t i = 0; i < shown; ++i)
     {
+        const terminals::Entry& entry = m_entries[i];
         text += L"  ";
         text += terminals::StateEmoji(entry.state);
         text += L" ";
@@ -613,26 +708,35 @@ std::wstring CTerminalStatusItem::BuildTooltipSection(bool zh) const
             text += L"[agy] ";
         text += terminals::StateLabel(entry.state, zh);
 
-        // 会话 id 通常是较长的 UUID，只取前 8 位便于辨认同一个终端
-        std::wstring short_id = entry.session_id.substr(0, 8);
-        text += zh ? L"（会话 " : L" (session ";
-        text += short_id;
+        if (!entry.cwd.empty())
+        {
+            text += L" · ";
+            text += SingleLineClip(BasenameOf(entry.cwd), 24);
+        }
+        else
+        {
+            text += L" · ";
+            text += entry.session_id.substr(0, 8);
+        }
         if (!entry.model.empty())
         {
-            text += zh ? L"，模型 " : L", model ";
-            text += entry.model;
+            text += L" (";
+            text += SingleLineClip(entry.model, 28);
+            text += L")";
         }
         if (!entry.error_type.empty())
         {
-            text += zh ? L"，错误类型 " : L", error type ";
-            text += entry.error_type;
+            text += L" [";
+            text += SingleLineClip(entry.error_type, 20);
+            text += L"]";
         }
-        if (!entry.cwd.empty())
-        {
-            text += zh ? L"，目录 " : L", dir ";
-            text += entry.cwd;
-        }
-        text += zh ? L"）\n" : L")\n";
+        text += L"\n";
+    }
+    if (m_entries.size() > shown)
+    {
+        const size_t hidden = m_entries.size() - shown;
+        text += zh ? (L"  ...另有 " + std::to_wstring(hidden) + L" 个终端\n")
+                   : (L"  ..." + std::to_wstring(hidden) + L" more\n");
     }
     return text;
 }
@@ -717,28 +821,36 @@ void CClaudeUsagePlugin::DataRequired()
 void CClaudeUsagePlugin::BuildTooltip(const usage::Snapshot& snapshot, time_t now)
 {
     const bool zh = PluginUseChinese();
-    std::wstring text = m_item_terminals.BuildTooltipSection(zh) + L"\n";
+    std::wstring text = m_item_terminals.BuildTooltipSection(zh);
 
     // 顶部一行：当前 provider 模式，方便确认走的是官方、三方还是 agy
     const usage::ProviderMode mode = usage::Service::Instance().GetProviderConfig().mode;
-    text += zh ? L"当前 provider：" : L"Provider: ";
-    text += std::wstring(ProviderModeLabel(mode, zh));
-    text += L"\n\n";
+    text += zh ? L"模式：" : L"Mode: ";
+    text += (mode == usage::ProviderMode::Auto)
+                ? (zh ? L"自动" : L"Auto")
+                : ProviderModeLabel(mode, zh);
+    text += L"\n";
 
     auto append_period = [&](const wchar_t* label, const usage::Period& period)
     {
         if (!period.present)
             return;
         text += label;
-        text += FormatPercent(period.utilization);
-        if (period.resets_at != 0)
+        if (period.resets_at > 0 && now >= period.resets_at)
         {
-            text += zh ? L"，" : L", ";
-            text += zh ? L"重置于 " : L"resets at ";
-            text += timeutil::FormatResetAt(period.resets_at, now);
-            text += L" (";
-            text += timeutil::FormatTimeToReset(period.resets_at, now);
+            text += zh ? L"已重置(" : L"reset(";
+            text += FormatPercent(period.utilization);
             text += L")";
+        }
+        else
+        {
+            text += FormatPercent(period.utilization);
+            if (period.resets_at != 0)
+            {
+                text += L" (";
+                text += timeutil::FormatTimeToReset(period.resets_at, now);
+                text += L")";
+            }
         }
         text += L"\n";
     };
@@ -746,30 +858,32 @@ void CClaudeUsagePlugin::BuildTooltip(const usage::Snapshot& snapshot, time_t no
     auto append_agy_section = [&](bool standalone_header)
     {
         if (standalone_header)
-            text += zh ? L"\n\nGoogle agy 额度：\n" : L"\n\nGoogle agy quota:\n";
+            text += L"Google Gemini";
 
         if (!m_agy_snapshot.has_data)
         {
+            if (standalone_header)
+                text += L": ";
             text += m_agy_snapshot.error.empty()
-                        ? (zh ? L"尚未取得 agy 额度快照" : L"No agy quota snapshot yet")
-                        : m_agy_snapshot.error;
+                        ? (zh ? L"暂无快照\n" : L"No snapshot\n")
+                        : SingleLineClip(m_agy_snapshot.error, 60) + L"\n";
             return;
         }
 
-        if (!m_agy_snapshot.plan_tier.empty() || !m_agy_snapshot.model.empty())
+        if (standalone_header)
         {
             if (!m_agy_snapshot.plan_tier.empty())
             {
-                text += zh ? L"订阅等级：" : L"Plan: ";
-                text += m_agy_snapshot.plan_tier;
+                text += L" (";
+                text += SingleLineClip(m_agy_snapshot.plan_tier, 24);
+                text += L")";
             }
-            if (!m_agy_snapshot.model.empty())
-            {
-                if (!m_agy_snapshot.plan_tier.empty())
-                    text += L" · ";
-                text += zh ? L"模型：" : L"Model: ";
-                text += m_agy_snapshot.model;
-            }
+            text += L":\n";
+        }
+        else if (!m_agy_snapshot.plan_tier.empty())
+        {
+            text += zh ? L"订阅：" : L"Plan: ";
+            text += SingleLineClip(m_agy_snapshot.plan_tier, 24);
             text += L"\n";
         }
 
@@ -780,14 +894,21 @@ void CClaudeUsagePlugin::BuildTooltip(const usage::Snapshot& snapshot, time_t no
             text += L": ";
             if (b.has_fraction)
             {
-                text += FormatPercent(b.utilization);
-                if (b.resets_at != 0)
+                if (b.resets_at > 0 && now >= b.resets_at)
                 {
-                    text += zh ? L"，重置于 " : L", resets at ";
-                    text += timeutil::FormatResetAt(b.resets_at, now);
-                    text += L" (";
-                    text += timeutil::FormatTimeToReset(b.resets_at, now);
+                    text += zh ? L"已重置(" : L"reset(";
+                    text += FormatPercent(b.utilization);
                     text += L")";
+                }
+                else
+                {
+                    text += FormatPercent(b.utilization);
+                    if (b.resets_at != 0)
+                    {
+                        text += L" (";
+                        text += timeutil::FormatTimeToReset(b.resets_at, now);
+                        text += L")";
+                    }
                 }
             }
             if (b.has_amount)
@@ -795,24 +916,25 @@ void CClaudeUsagePlugin::BuildTooltip(const usage::Snapshot& snapshot, time_t no
                 if (b.has_fraction)
                     text += L" · ";
                 wchar_t amt[64]{};
-                _snwprintf_s(amt, _TRUNCATE, zh ? L"剩余 %.0f" : L"%.0f left", b.remaining_amount);
+                _snwprintf_s(amt, _TRUNCATE, zh ? L"余 %.0f" : L"%.0f left", b.remaining_amount);
                 text += amt;
             }
             if (b.disabled)
-                text += zh ? L"（已禁用）" : L" (disabled)";
+                text += zh ? L"(禁用)" : L"(off)";
             text += L"\n";
         }
 
         if (m_agy_snapshot.has_cost && m_agy_snapshot.cost_usd > 0.0)
         {
             wchar_t cost_buf[64]{};
-            _snwprintf_s(cost_buf, _TRUNCATE, zh ? L"会话估算费用：$%.4f\n" : L"Estimated session cost: $%.4f\n",
+            _snwprintf_s(cost_buf, _TRUNCATE, zh ? L"估算费用：$%.4f\n" : L"Est. cost: $%.4f\n",
                          m_agy_snapshot.cost_usd);
             text += cost_buf;
         }
 
-        text += zh ? L"快照更新于 " : L"Snapshot updated ";
+        text += zh ? L"快照：" : L"Snap: ";
         text += timeutil::FormatClock(m_agy_snapshot.updated_at);
+        text += L"\n";
     };
 
     if (mode == usage::ProviderMode::Agy)
@@ -823,50 +945,43 @@ void CClaudeUsagePlugin::BuildTooltip(const usage::Snapshot& snapshot, time_t no
     {
         if (snapshot.last_status == usage::Status::ThirdParty)
         {
-            // 三方模型场景：把 ANTHROPIC_BASE_URL 显示给用户，便于确认走的是哪个网关
-            text += zh ? L"当前走的是三方模型（非 Anthropic 官方）"
-                       : L"Using a third-party model (not Anthropic official)";
+            text += zh ? L"三方模型：" : L"3P endpoint: ";
+            text += snapshot.base_url.empty() ? (zh ? L"(未设置)" : L"(unset)")
+                                              : SingleLineClip(snapshot.base_url, 48);
             text += L"\n";
-            text += zh ? L"端点：" : L"Endpoint: ";
-            text += snapshot.base_url.empty() ? (zh ? L"（未设置 ANTHROPIC_BASE_URL）" : L"(not set)")
-                                              : snapshot.base_url;
-            text += L"\n";
-            text += zh ? L"三方网关不代理 OAuth 用量接口，本插件无法读取额度。"
-                       : L"Third-party gateways don't proxy the OAuth usage endpoint; "
-                          L"this plugin can't read usage.";
         }
         else if (snapshot.has_data)
         {
-            append_period(zh ? L"5 小时窗口：" : L"5-hour window: ", snapshot.data.five_hour);
-            append_period(zh ? L"7 天窗口：" : L"7-day window: ", snapshot.data.seven_day);
-            append_period(zh ? L"  Opus 7 天：" : L"  Opus 7d: ", snapshot.data.seven_day_opus);
-            append_period(zh ? L"  Sonnet 7 天：" : L"  Sonnet 7d: ", snapshot.data.seven_day_sonnet);
+            append_period(L"5h: ", snapshot.data.five_hour);
+            append_period(L"7d: ", snapshot.data.seven_day);
+            append_period(L"Opus 7d: ", snapshot.data.seven_day_opus);
+            append_period(L"Sonnet 7d: ", snapshot.data.seven_day_sonnet);
 
             if (snapshot.data.extra.present && snapshot.data.extra.enabled)
             {
                 wchar_t buffer[128]{};
-                _snwprintf_s(buffer, _TRUNCATE, L"%s%.0f%% ($%.0f / $%.0f)\n",
-                             zh ? L"额外用量：" : L"Extra usage: ",
+                _snwprintf_s(buffer, _TRUNCATE, L"%s%.0f%% ($%.0f/$%.0f)\n",
+                             zh ? L"额外：" : L"Extra: ",
                              snapshot.data.extra.utilization,
                              snapshot.data.extra.used_credits,
                              snapshot.data.extra.monthly_limit);
                 text += buffer;
             }
 
-            text += zh ? L"更新于 " : L"Updated ";
+            text += zh ? L"更新：" : L"Upd: ";
             text += timeutil::FormatClock(snapshot.updated_at);
+            text += L"\n";
         }
         else
         {
-            text += zh ? L"尚未取得 Claude 用量数据" : L"No Claude usage data yet";
+            text += zh ? L"Claude：暂无数据\n" : L"Claude: no data\n";
         }
 
         if (!snapshot.last_error.empty())
         {
+            text += zh ? L"错误：" : L"Err: ";
+            text += SingleLineClip(snapshot.last_error, 60);
             text += L"\n";
-            text += zh ? L"最近一次取数失败：" : L"Last fetch failed: ";
-            text += L"\n";
-            text += snapshot.last_error;
         }
 
         // 只要本地存在 agy 快照文件或处于 agy 演示模式，也在提示里附上 agy 分节，
@@ -875,9 +990,10 @@ void CClaudeUsagePlugin::BuildTooltip(const usage::Snapshot& snapshot, time_t no
             append_agy_section(true);
     }
 
-    text += L"\n";
-    text += zh ? L"（双击立即刷新）" : L"(double-click to refresh now)";
+    while (!text.empty() && text.back() == L'\n')
+        text.pop_back();
 
+    TruncateSafe(text, kMaxTooltipChars);
     m_tooltip.swap(text);
 }
 
@@ -888,10 +1004,10 @@ const wchar_t* CClaudeUsagePlugin::GetInfo(PluginInfoIndex index)
     case TMI_NAME:
         return Pick(L"AI 用量监控", L"AI Usage Monitor");
     case TMI_DESCRIPTION:
-        return Pick(L"显示 Claude / minimax / Google agy 的 5 小时与 7 天已用额度、重置倒计时，"
+        return Pick(L"显示 Anthropic Claude / MiniMax / Google Gemini 的 5 小时与 7 天已用额度、重置倒计时，"
                     L"以及运行中 AI 终端的状态圆点。",
-                    L"Shows 5-hour / 7-day usage and reset timers for Claude, minimax, and "
-                    L"Google agy, plus live status dots for running AI terminals.");
+                    L"Shows 5-hour / 7-day usage and reset timers for Anthropic Claude, MiniMax, and "
+                    L"Google Gemini, plus live status dots for running AI terminals.");
     case TMI_AUTHOR:
         return L"littleji";
     case TMI_COPYRIGHT:
@@ -953,28 +1069,28 @@ int CClaudeUsagePlugin::GetCommandCount()
 
 const wchar_t* CClaudeUsagePlugin::GetCommandName(int command_index)
 {
-    const usage::ProviderMode cur = usage::Service::Instance().GetProviderConfig().mode;
     switch (command_index)
     {
     case 0: return Pick(L"立即刷新用量", L"Refresh usage now");
-    case 1:
-        return cur == usage::ProviderMode::Official
-            ? Pick(L"● Anthropic 官方", L"● Anthropic official")
-            : Pick(L"   切换到 Anthropic 官方", L"   Switch to Anthropic official");
-    case 2:
-        return cur == usage::ProviderMode::Minimax
-            ? Pick(L"● minimax 三方", L"● minimax third-party")
-            : Pick(L"   切换到 minimax 三方", L"   Switch to minimax third-party");
-    case 3:
-        return cur == usage::ProviderMode::Agy
-            ? Pick(L"● Google agy", L"● Google agy")
-            : Pick(L"   切换到 Google agy", L"   Switch to Google agy");
-    case 4:
-        return cur == usage::ProviderMode::Auto
-            ? Pick(L"● 自动模式", L"● Auto mode")
-            : Pick(L"   切换到自动模式", L"   Switch to auto mode");
+    case 1: return Pick(L"切换到 Anthropic Claude", L"Switch to Anthropic Claude");
+    case 2: return Pick(L"切换到 MiniMax", L"Switch to MiniMax");
+    case 3: return Pick(L"切换到 Google Gemini", L"Switch to Google Gemini");
+    case 4: return Pick(L"切换到自动模式", L"Switch to Auto mode");
     }
     return nullptr;
+}
+
+int CClaudeUsagePlugin::IsCommandChecked(int command_index)
+{
+    const usage::ProviderMode cur = usage::Service::Instance().GetProviderConfig().mode;
+    switch (command_index)
+    {
+    case 1: return cur == usage::ProviderMode::Official ? 1 : 0;
+    case 2: return cur == usage::ProviderMode::Minimax ? 1 : 0;
+    case 3: return cur == usage::ProviderMode::Agy ? 1 : 0;
+    case 4: return cur == usage::ProviderMode::Auto ? 1 : 0;
+    default: return 0;
+    }
 }
 
 /** 把 [provider] mode 改成指定值；修改后重新读取配置并触发一次刷新 */

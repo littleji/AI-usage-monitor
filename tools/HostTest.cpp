@@ -569,6 +569,9 @@ int wmain(int argc, wchar_t* argv[])
     Check(tooltip != nullptr, L"GetTooltipInfo 非空");
     if (tooltip != nullptr)
     {
+        const size_t tip_len = ::wcslen(tooltip);
+        Line(L"    长度: " + std::to_wstring(tip_len) + L" chars");
+        Check(tip_len <= 380, L"鼠标提示长度不超过 380 字符（避免触发 TrafficMonitor 1024 上限报错）");
         Line(L"--------------------------------");
         Line(tooltip);
         Line(L"--------------------------------");

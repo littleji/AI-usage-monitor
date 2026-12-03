@@ -61,7 +61,7 @@ public:
     {
         return static_cast<int>(::InterlockedCompareExchange(&m_refresh_interval, 0, 0));
     }
-    std::wstring GetConfigPath() const { return m_config_path; }
+    std::wstring GetConfigPath() const;
 
 private:
     Service();

@@ -227,10 +227,11 @@ OAuth 用量接口只挂在官方 `api.anthropic.com`，三方网关不会代理
 或直接在任务栏右键菜单里点：
 
 ```
-● minimax 三方              ← 当前选中
-   切换到 Anthropic 官方
-   切换到自动模式
 立即刷新用量
+   切换到 Anthropic Claude
+● MiniMax                   ← 当前选中
+   切换到 Google AGY
+   切换到自动模式
 ```
 
 ini 里配置如下：

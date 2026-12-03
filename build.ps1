@@ -366,7 +366,7 @@ if ($LASTEXITCODE -ne 0) { throw "插件编译失败（退出码 $LASTEXITCODE�
 # /SUBSYSTEM:WINDOWS 保证被 Claude Code 拉起时不闪控制台窗口，入口仍用 wmain。
 $hookExePath = Join-Path $outDir 'claude-hook-status.exe'
 Write-Host "编译 hook 命令 -> $hookExePath" -ForegroundColor Cyan
-& cl @commonFlags "$root\tools\ClaudeHookStatus.cpp" "$root\src\Json.cpp" `
+& cl @commonFlags "$root\tools\ClaudeHookStatus.cpp" "$root\src\Json.cpp" "$root\src\TimeUtil.cpp" `
     /link @linkOpt "/OUT:$hookExePath" /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup `
     kernel32.lib ole32.lib 2>&1 |
     ForEach-Object { Write-Host $_ }

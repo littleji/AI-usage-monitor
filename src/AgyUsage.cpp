@@ -253,6 +253,7 @@ const Bucket* PickBucket(const std::vector<Bucket>& buckets,
     // 3. 按优先级评分：匹配当前模型家族 > gemini 桶 > 利用率更高（更吃紧的配额更值得提示）
     //    agy 实际把 Claude/GPT 等第三方模型的额度归到 "3p-5h" / "3p-weekly" 桶，
     //    因此非 gemini 家族也视为匹配 "3p" 前缀的桶。
+    //    已过重置时刻的桶按 0% 计分，避免昨天残留的高利用率干扰选桶。
     const bool third_party_family = !family_hint.empty() && family_hint != L"gemini";
     auto score = [&](const Bucket* b) -> int {
         int s = 0;
@@ -262,7 +263,8 @@ const Bucket* PickBucket(const std::vector<Bucket>& buckets,
             s += 200;
         if (ContainsI(b->id, L"gemini"))
             s += 100;
-        s += static_cast<int>(b->utilization);
+        const bool expired = (b->resets_at > 0 && base_time > 0 && base_time >= b->resets_at);
+        s += expired ? 0 : static_cast<int>(b->utilization);
         return s;
     };
 
@@ -425,7 +427,7 @@ bool ParseSnapshotJson(const std::string& json_text, const Config& cfg,
             if (node.GetString("reset_time", reset_time_str) && !reset_time_str.empty())
             {
                 time_t epoch = 0;
-                if (timeutil::Iso8601ToEpoch(reset_time_str, epoch))
+                if (timeutil::Iso8601ToEpoch(reset_time_str, epoch) && epoch > 0)
                     bucket.resets_at = epoch;
             }
             if (bucket.resets_at == 0 && bucket.reset_in_seconds > 0)
